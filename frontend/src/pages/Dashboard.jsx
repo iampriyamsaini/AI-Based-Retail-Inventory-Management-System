@@ -1,7 +1,8 @@
 import React, { useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
-import { formatCurrency, formatDate, formatDateTime } from '../utils/formatters';
+import { useAuth } from '../context/AuthContext';
+import { formatCurrency, formatDate } from '../utils/formatters';
 import { StatCard } from '../components/common/StatCard';
 import { Badge } from '../components/common/Badge';
 import {
@@ -17,7 +18,9 @@ import {
   ArrowRight,
   Boxes,
   Truck,
-  Sparkles
+  Sparkles,
+  CalendarDays,
+  CalendarRange
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -37,6 +40,12 @@ import {
 
 export const Dashboard = () => {
   const navigate = useNavigate();
+  const { user } = useAuth();
+  // Staff see only their own sales performance. Business-wide financial cards
+  // and KPIs (business sales totals, wastage loss, business monthly target and
+  // inventory valuation) are withheld. The backend enforces the same rule on
+  // /analytics/sales-summary, so this is presentation only.
+  const isStaff = user?.role === 'Staff';
   const {
     products,
     sales,
@@ -45,7 +54,8 @@ export const Dashboard = () => {
     purchaseOrders,
     stats,
     settings,
-    monthlyTargets
+    monthlyTargets,
+    salesSummary
   } = useApp();
 
   // Category distribution for PieChart
@@ -77,79 +87,42 @@ export const Dashboard = () => {
 
 
 
-  // Daily Sales Overview (Past 7 Days)
+  // Daily Net Sales Overview (Past 7 Days) — refund-adjusted so a completed
+  // refund reduces the day it actually completed, not the invoice's day.
   const dailySalesData = useMemo(() => {
-    const today = new Date();
-    const days = [];
+    const series = salesSummary?.daily || [];
 
-    for (let i = 6; i >= 0; i--) {
-      const date = new Date(
-        today.getFullYear(),
-        today.getMonth(),
-        today.getDate() - i
-      );
+    return series.map((entry, index) => {
+      const date = new Date(`${entry.date}T00:00:00`);
 
-      const dateKey = [
-        date.getFullYear(),
-        String(date.getMonth() + 1).padStart(2, '0'),
-        String(date.getDate()).padStart(2, '0')
-      ].join('-');
-
-      const daySales = sales.filter(
-        (sale) => sale.date && sale.date.startsWith(dateKey)
-      );
-
-      days.push({
-        day: i === 0
+      return {
+        day: index === series.length - 1
           ? 'Today'
           : date.toLocaleDateString('en-IN', { weekday: 'short' }),
-        sales: daySales.reduce(
-          (total, sale) => total + Number(sale.total || 0),
-          0
-        ),
-        orders: daySales.length
-      });
-    }
-
-    return days;
-  }, [sales]);
+        sales: Number(entry.netSales || 0),
+        gross: Number(entry.grossSales || 0),
+        refunds: Number(entry.completedRefunds || 0)
+      };
+    });
+  }, [salesSummary]);
 
 
 
-  // Monthly Revenue Data (Last 6 Months) - MongoDB Sales & Targets
+  // Monthly Net Revenue Data (Last 6 Months) — refund-adjusted, merged with
+  // the stored monthly targets.
   const monthlyRevenueData = useMemo(() => {
-    const today = new Date();
-    const months = [];
+    const series = salesSummary?.monthly || [];
 
-    for (let i = 5; i >= 0; i--) {
-      const monthDate = new Date(
-        today.getFullYear(),
-        today.getMonth() - i,
-        1
-      );
-
-      const year = monthDate.getFullYear();
-      const monthNumber = String(monthDate.getMonth() + 1).padStart(2, '0');
-      const monthKey = `${year}-${monthNumber}`;
-
-      const monthlySales = sales.filter(
-        (sale) => sale.date && sale.date.startsWith(monthKey)
-      );
-
-      const revenue = monthlySales.reduce(
-        (total, sale) => total + Number(sale.total || 0),
-        0
-      );
-
-      months.push({
-        month: monthDate.toLocaleDateString('en-IN', { month: 'short' }),
-        revenue,
-        target: Number(monthlyTargets[monthKey] ?? 0)
-      });
-    }
-
-    return months;
-  }, [sales, monthlyTargets]);
+    return series.map((entry) => ({
+      month: new Date(`${entry.month}-01T00:00:00`).toLocaleDateString('en-IN', {
+        month: 'short'
+      }),
+      revenue: Number(entry.netSales || 0),
+      gross: Number(entry.grossSales || 0),
+      refunds: Number(entry.completedRefunds || 0),
+      target: Number(monthlyTargets[entry.month] ?? 0)
+    }));
+  }, [salesSummary, monthlyTargets]);
 
 
 
@@ -159,6 +132,53 @@ export const Dashboard = () => {
     target: 0
   };
 
+  const monthlyTargetChange =
+    Number.isFinite(currentMonthData.revenue) &&
+      Number.isFinite(currentMonthData.target) &&
+      currentMonthData.target > 0
+      ? ((currentMonthData.revenue - currentMonthData.target) / currentMonthData.target) * 100
+      : null;
+
+  // Refund-adjusted sales for every reporting period, computed server-side so
+  // the Dashboard and Sales Analytics always agree.
+  const summaryPeriods = salesSummary?.periods || {};
+
+  const emptyPeriod = { grossSales: 0, completedRefunds: 0, netSales: 0, wastageLoss: 0 };
+
+  const periodCards = [
+    {
+      key: 'today',
+      label: 'Today',
+      Icon: Clock,
+      accent: 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-400'
+    },
+    {
+      key: 'weekly',
+      label: 'This Week',
+      Icon: CalendarDays,
+      accent: 'bg-blue-50 text-blue-600 dark:bg-blue-950/40 dark:text-blue-400'
+    },
+    {
+      key: 'monthly',
+      label: 'This Month',
+      Icon: TrendingUp,
+      accent: 'bg-purple-50 text-purple-600 dark:bg-purple-950/40 dark:text-purple-400'
+    },
+    {
+      key: 'yearly',
+      label: 'This Year',
+      Icon: CalendarRange,
+      accent: 'bg-indigo-50 text-indigo-600 dark:bg-indigo-950/40 dark:text-indigo-400'
+    }
+  ].map((card) => ({ ...card, value: summaryPeriods[card.key] || emptyPeriod }));
+
+  const todayNet = (summaryPeriods.today || emptyPeriod).netSales;
+  const yesterdayNet = (summaryPeriods.yesterday || emptyPeriod).netSales;
+
+  // Like-for-like comparison: both days use refund-adjusted Net Sales.
+  const todayNetChange = yesterdayNet > 0
+    ? ((todayNet - yesterdayNet) / yesterdayNet) * 100
+    : null;
 
 
 
@@ -180,7 +200,7 @@ export const Dashboard = () => {
             AI Enterprise Inventory v2.0
           </div>
           <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight">
-            Welcome back, {settings.currentUser.name}
+            Welcome back, {user?.fullName || 'there'}
           </h2>
           <p className="text-blue-200/90 text-xs sm:text-sm mt-1 max-w-xl">
             Live operations dashboard for {settings.store.name}. You have{' '}
@@ -220,8 +240,101 @@ export const Dashboard = () => {
         <div className="absolute right-0 -bottom-10 w-96 h-96 bg-blue-500/10 rounded-full blur-3xl pointer-events-none" />
       </div>
 
-      {/* 8 Statistics Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+      {/* Refund-Adjusted Sales — Today / Weekly / Monthly / Yearly */}
+      <div>
+        <div className="mb-3">
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+            {isStaff ? 'My Sales Performance (Refund-Adjusted)' : 'Sales Performance (Refund-Adjusted)'}
+          </h3>
+          <p className="text-xs text-slate-400">
+            {isStaff
+              ? 'Your own sales: Net Sales = Gross Sales − Completed Refunds.'
+              : 'Net Sales = Gross Sales − Completed Refunds. Wastage Loss is an inventory-cost expense, tracked separately from revenue.'}
+          </p>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          {periodCards.map(({ key, label, value, Icon, accent }) => (
+            <div
+              key={key}
+              className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 shadow-soft"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
+                  {label}
+                </span>
+                <div className={`p-2.5 rounded-xl ${accent}`}>
+                  <Icon className="w-5 h-5" />
+                </div>
+              </div>
+
+              <div className="mt-3">
+                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Net Sales</p>
+                <h4 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
+                  {formatCurrency(value.netSales, settings.store.currency)}
+                </h4>
+
+                {key === 'today' && (
+                  <p className={`text-[11px] font-semibold mt-1 ${todayNetChange === null
+                    ? 'text-slate-400'
+                    : todayNetChange >= 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                    }`}>
+                    {todayNetChange === null
+                      ? 'No sales yesterday to compare'
+                      : `${todayNetChange >= 0 ? '+' : ''}${todayNetChange.toFixed(1)}% vs yesterday`}
+                  </p>
+                )}
+
+                {!isStaff && key === 'monthly' && monthlyTargetChange !== null && (
+                  <p className={`text-[11px] font-semibold mt-1 ${monthlyTargetChange >= 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                    }`}>
+                    {monthlyTargetChange === 0
+                      ? 'On target'
+                      : `${monthlyTargetChange > 0 ? '+' : ''}${monthlyTargetChange.toFixed(1)}% vs target`}
+                  </p>
+                )}
+              </div>
+
+              <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500 dark:text-slate-400">Gross Sales</span>
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    {formatCurrency(value.grossSales, settings.store.currency)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500 dark:text-slate-400">Completed Refunds</span>
+                  <span className="font-semibold text-rose-600 dark:text-rose-400">
+                    −{formatCurrency(value.completedRefunds, settings.store.currency)}
+                  </span>
+                </div>
+                {!isStaff && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">Wastage Loss</span>
+                    <span className="font-semibold text-amber-600 dark:text-amber-400">
+                      {formatCurrency(value.wastageLoss, settings.store.currency)}
+                    </span>
+                  </div>
+                )}
+                {!isStaff && key === 'monthly' && currentMonthData.target > 0 && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">Monthly Target</span>
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      {formatCurrency(currentMonthData.target, settings.store.currency)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Store Operations */}
+      <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
         <StatCard
           title="Total Products"
           value={stats.totalProducts}
@@ -238,48 +351,16 @@ export const Dashboard = () => {
           color="indigo"
           onClick={() => navigate('/inventory')}
         />
-        <StatCard
-          title="Inventory Valuation"
-          value={formatCurrency(stats.inventoryValuation, settings.store.currency)}
-          subtitle="At cost basis"
-          icon={CircleDollarSign}
-          color="emerald"
-          onClick={() => navigate('/inventory')}
-        />
-        <StatCard
-          title="Today's Sales"
-          value={formatCurrency(stats.todaySalesRevenue, settings.store.currency)}
-          subtitle={`${stats.todaySalesCount} orders completed`}
-          icon={TrendingUp}
-          color="emerald"
-          trend={
-            stats.todaySalesChange === null
-              ? stats.todaySalesRevenue > 0
-                ? 'No sales yesterday'
-                : 'No comparison'
-              : `${stats.todaySalesChange >= 0 ? '+' : ''}${stats.todaySalesChange.toFixed(1)}% vs yesterday`
-          }
-          trendType={
-            stats.todaySalesChange === null
-              ? 'neutral'
-              : stats.todaySalesChange >= 0
-                ? 'up'
-                : 'down'
-          }
-          onClick={() => navigate('/sales')}
-        />
-        <StatCard
-          title="Monthly Revenue"
-          value={formatCurrency(currentMonthData.revenue, settings.store.currency)}
-          subtitle={
-            currentMonthData.target > 0
-              ? `Target: ${formatCurrency(currentMonthData.target, settings.store.currency)}`
-              : 'Monthly target not set'
-          }
-          icon={TrendingUp}
-          color="purple"
-          onClick={() => navigate('/analytics')}
-        />
+        {!isStaff && (
+          <StatCard
+            title="Inventory Valuation"
+            value={formatCurrency(stats.inventoryValuation, settings.store.currency)}
+            subtitle="At cost basis"
+            icon={CircleDollarSign}
+            color="emerald"
+            onClick={() => navigate('/inventory')}
+          />
+        )}
         <StatCard
           title="Low Stock Items"
           value={stats.lowStockCount}
@@ -316,11 +397,11 @@ export const Dashboard = () => {
         <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-soft">
           <div className="flex items-center justify-between mb-4">
             <div>
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Daily Sales Overview</h3>
-              <p className="text-xs text-slate-400">7-Day revenue & checkout volume</p>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Daily Net Sales Overview</h3>
+              <p className="text-xs text-slate-400">7-day gross sales, completed refunds & net sales</p>
             </div>
             <span className="text-xs font-semibold text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 px-2.5 py-1 rounded-lg">
-              Live POS Feed
+              Refund-Adjusted
             </span>
           </div>
           <div className="h-64">
@@ -336,8 +417,27 @@ export const Dashboard = () => {
                 <XAxis dataKey="day" stroke="#94a3b8" fontSize={11} tickLine={false} />
                 <YAxis stroke="#94a3b8" fontSize={11} tickLine={false} tickFormatter={(v) => `₹${v}`} />
                 <Tooltip
-                  formatter={(val) => [`₹ ${val.toLocaleString()}`, 'Revenue']}
-                  contentStyle={{ backgroundColor: '#0f172a', borderRadius: '12px', borderColor: '#1e293b', color: '#fff' }}
+                  content={({ active, payload, label }) => {
+                    if (!active || !payload || !payload.length) return null;
+                    const point = payload[0].payload;
+                    return (
+                      <div className="bg-slate-900 rounded-xl border border-slate-800 text-white px-3 py-2 text-xs space-y-1">
+                        <p className="font-bold">{label}</p>
+                        <div className="flex items-center justify-between gap-4">
+                          <span className="text-slate-400">Gross Sales</span>
+                          <span className="font-semibold">{formatCurrency(point.gross, settings.store.currency)}</span>
+                        </div>
+                        <div className="flex items-center justify-between gap-4">
+                          <span className="text-slate-400">Completed Refunds</span>
+                          <span className="font-semibold text-rose-400">−{formatCurrency(point.refunds, settings.store.currency)}</span>
+                        </div>
+                        <div className="flex items-center justify-between gap-4 border-t border-slate-700 pt-1">
+                          <span className="text-slate-300 font-semibold">Net Sales</span>
+                          <span className="font-bold text-blue-400">{formatCurrency(point.sales, settings.store.currency)}</span>
+                        </div>
+                      </div>
+                    );
+                  }}
                 />
                 <Area type="monotone" dataKey="sales" stroke="#2563eb" strokeWidth={2.5} fillOpacity={1} fill="url(#salesGrad)" />
               </AreaChart>
@@ -394,8 +494,14 @@ export const Dashboard = () => {
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-soft">
           <div className="flex items-center justify-between mb-4">
             <div>
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Monthly Revenue vs Target</h3>
-              <p className="text-xs text-slate-400">Historical performance & target comparison</p>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                {isStaff ? 'My Monthly Net Sales' : 'Monthly Net Sales vs Target'}
+              </h3>
+              <p className="text-xs text-slate-400">
+                {isStaff
+                  ? 'Your refund-adjusted monthly sales'
+                  : 'Refund-adjusted performance & target comparison'}
+              </p>
             </div>
           </div>
           <div className="h-60">
@@ -405,12 +511,40 @@ export const Dashboard = () => {
                 <XAxis dataKey="month" stroke="#94a3b8" fontSize={11} tickLine={false} />
                 <YAxis stroke="#94a3b8" fontSize={11} tickLine={false} tickFormatter={(v) => `₹${v / 1000}k`} />
                 <Tooltip
-                  formatter={(val) => [`₹ ${val.toLocaleString()}`]}
-                  contentStyle={{ backgroundColor: '#0f172a', borderRadius: '12px', borderColor: '#1e293b', color: '#fff' }}
+                  content={({ active, payload, label }) => {
+                    if (!active || !payload || !payload.length) return null;
+                    const point = payload[0].payload;
+                    return (
+                      <div className="bg-slate-900 rounded-xl border border-slate-800 text-white px-3 py-2 text-xs space-y-1">
+                        <p className="font-bold">{label}</p>
+                        <div className="flex items-center justify-between gap-4">
+                          <span className="text-slate-400">Gross Sales</span>
+                          <span className="font-semibold">{formatCurrency(point.gross, settings.store.currency)}</span>
+                        </div>
+                        <div className="flex items-center justify-between gap-4">
+                          <span className="text-slate-400">Completed Refunds</span>
+                          <span className="font-semibold text-rose-400">−{formatCurrency(point.refunds, settings.store.currency)}</span>
+                        </div>
+                        <div className="flex items-center justify-between gap-4 border-t border-slate-700 pt-1">
+                          <span className="text-slate-300 font-semibold">Net Sales</span>
+                          <span className="font-bold text-blue-400">{formatCurrency(point.revenue, settings.store.currency)}</span>
+                        </div>
+                        {!isStaff && point.target > 0 && (
+                          <div className="flex items-center justify-between gap-4">
+                            <span className="text-slate-400">Monthly Target</span>
+                            <span className="font-semibold">{formatCurrency(point.target, settings.store.currency)}</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }}
                 />
                 <Legend wrapperStyle={{ fontSize: '11px', paddingTop: '10px' }} />
-                <Bar dataKey="revenue" name="Actual Revenue" fill="#3b82f6" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="target" name="Monthly Target" fill="#cbd5e1" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="revenue" name={isStaff ? 'My Net Sales' : 'Net Sales'} fill="#3b82f6" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="refunds" name="Completed Refunds" fill="#f43f5e" radius={[4, 4, 0, 0]} />
+                {!isStaff && (
+                  <Bar dataKey="target" name="Monthly Target" fill="#cbd5e1" radius={[4, 4, 0, 0]} />
+                )}
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -600,7 +734,7 @@ export const Dashboard = () => {
                   <span className="font-bold text-slate-900 dark:text-white">
                     {formatCurrency(po.totalAmount, settings.store.currency)}
                   </span>
-                  <p className="text-[10px] text-slate-400">{po.orderDate}</p>
+                  <p className="text-[10px] text-slate-400">{formatDate(po.orderDate)}</p>
                 </div>
               </div>
             ))}

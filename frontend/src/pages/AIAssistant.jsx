@@ -1,202 +1,10 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
-import { formatCurrency } from '../utils/formatters';
+import { assistantService } from '../services/api';
 import { BotMessageSquare, Send, Sparkles, User, RefreshCw, Package, TrendingUp, AlertTriangle, Truck, Calendar, ChevronRight } from 'lucide-react';
 
-// Pre-built Retail AI Response Engine (Demo Mode)
-const buildAIResponse = (message, { products, sales, alerts, suppliers, purchaseOrders, settings, stats }) => {
-  const lowerMsg = message.toLowerCase().trim();
-
-  // ──────────────────── HELPER COMPUTATIONS ────────────────────
-  const lowStockItems = products.filter(p => p.currentStock > 0 && p.currentStock <= p.minStockLevel);
-  const outOfStockItems = products.filter(p => p.currentStock === 0);
-  const criticalItems = products.filter(p => p.currentStock > 0 && p.currentStock <= Math.floor(p.minStockLevel / 2));
-
-  const today = new Date().toISOString().split('T')[0];
-  const expiredItems = products.filter(p => p.expiryDate && p.expiryDate < today);
-  const nearExpiryItems = products.filter(p => {
-    if (!p.expiryDate) return false;
-    const diff = Math.ceil((new Date(p.expiryDate) - new Date()) / (1000 * 60 * 60 * 24));
-    return diff >= 0 && diff <= 30;
-  });
-
-  // Top selling from sales data
-  const itemVolumes = {};
-  sales.forEach(s => s.items.forEach(i => { itemVolumes[i.name] = (itemVolumes[i.name] || 0) + i.quantity; }));
-  const topSellers = Object.entries(itemVolumes).sort((a, b) => b[1] - a[1]).slice(0, 3);
-
-  const totalRevenue = sales.reduce((acc, s) => acc + Number(s.total || 0), 0);
-  const currency = settings.store.currency;
-
-  // ──────────────────── INTENT MATCHING ────────────────────
-  if (lowerMsg.includes('low stock') || lowerMsg.includes('running low') || lowerMsg.includes('low inventory')) {
-    if (lowStockItems.length === 0 && outOfStockItems.length === 0) {
-      return {
-        text: `✅ **Great news!** All ${products.length} products currently have stock levels above their safety thresholds. No restock action is required at this time.`,
-        type: 'success',
-        suggestions: ['Show me top-selling products', 'What is my revenue today?', 'Show me near-expiry items']
-      };
-    }
-    const lines = [
-      `📦 **${lowStockItems.length + outOfStockItems.length} products** need your immediate attention:\n`,
-      ...outOfStockItems.map(p => `• 🔴 **${p.name}** — OUT OF STOCK (Min: ${p.minStockLevel})`),
-      ...criticalItems.filter(p => p.currentStock > 0).map(p => `• 🟠 **${p.name}** — CRITICAL: ${p.currentStock} units left (Min: ${p.minStockLevel})`),
-      ...lowStockItems.filter(p => p.currentStock > Math.floor(p.minStockLevel / 2)).map(p => `• 🟡 **${p.name}** — Low: ${p.currentStock}/${p.minStockLevel} units`),
-      `\n💡 Tip: Navigate to **Smart Alerts** to create Purchase Orders directly from alert cards.`
-    ];
-    return {
-      text: lines.join('\n'),
-      type: 'warning',
-      suggestions: ['Which products should I reorder?', 'Create purchase orders', 'Show me out-of-stock items']
-    };
-  }
-
-  if (lowerMsg.includes('reorder') || lowerMsg.includes('replenish') || lowerMsg.includes('order more') || lowerMsg.includes('purchase order')) {
-    const reorderItems = [...outOfStockItems, ...lowStockItems].slice(0, 5);
-    const lines = [
-      `🛒 **Recommended Reorder Priority Queue** (based on live stock vs. safety thresholds):\n`,
-      ...reorderItems.map((p, i) =>
-        `${i + 1}. **${p.name}**\n   Current: ${p.currentStock} | Min: ${p.minStockLevel} | Suggested Order: **+${Math.max(p.minStockLevel * 3, 20)} units** via ${p.supplierName || 'default supplier'}`
-      ),
-      `\n🔗 Go to **Purchase Orders** to issue procurement requests for these items.`
-    ];
-    return {
-      text: lines.join('\n'),
-      type: 'info',
-      suggestions: ['What are my top-selling products?', 'Which items are low in stock?', 'Show supplier lead times']
-    };
-  }
-
-  if (lowerMsg.includes('top sell') || lowerMsg.includes('best sell') || lowerMsg.includes('popular product') || lowerMsg.includes('fast moving')) {
-    if (topSellers.length === 0) {
-      return {
-        text: `📊 No POS sales data has been recorded yet. Complete some sales through the **POS Register** to see product velocity analytics.`,
-        type: 'info',
-        suggestions: ['Show me low stock items', 'What is my total revenue?']
-      };
-    }
-    const lines = [
-      `🏆 **Top-Selling Products by Volume** (from ${sales.length} recorded POS invoices):\n`,
-      ...topSellers.map(([name, qty], i) =>
-        `${i + 1}. **${name.length > 35 ? name.slice(0, 35) + '...' : name}** — ${qty} units sold`
-      ),
-      `\n📈 For detailed revenue charts and category breakdowns, check **Sales Analytics**.`
-    ];
-    return {
-      text: lines.join('\n'),
-      type: 'success',
-      suggestions: ['Show slow-moving products', 'What is my total revenue?', 'Which products are low in stock?']
-    };
-  }
-
-  if (lowerMsg.includes('expir') || lowerMsg.includes('near expiry') || lowerMsg.includes('expired') || lowerMsg.includes('shelf life')) {
-    if (expiredItems.length === 0 && nearExpiryItems.length === 0) {
-      return {
-        text: `✅ **All clear on expiry!** None of your ${products.filter(p => p.expiryDate).length} products with expiry dates are currently past or near their shelf-life limit.`,
-        type: 'success',
-        suggestions: ['Show me low stock items', 'Show me top-selling products']
-      };
-    }
-    const lines = [
-      `⚠️ **Shelf Life Alert Summary:**\n`,
-      expiredItems.length > 0
-        ? `• 🔴 **${expiredItems.length} EXPIRED items** — Immediate disposal write-off required:\n${expiredItems.map(p => `  → ${p.name} (Expired: ${p.expiryDate}, Stock: ${p.currentStock})`).join('\n')}`
-        : '',
-      nearExpiryItems.length > 0
-        ? `• 🟡 **${nearExpiryItems.length} Near-Expiry items** (≤30 days remaining):\n${nearExpiryItems.map(p => `  → ${p.name} (Expires: ${p.expiryDate}, Stock: ${p.currentStock})`).join('\n')}`
-        : '',
-      `\n💡 Navigate to **Expiry Tracking** to record wastage write-offs or apply promotional discounts.`
-    ].filter(Boolean);
-    return {
-      text: lines.join('\n'),
-      type: 'warning',
-      suggestions: ['How do I write off expired items?', 'Show me low stock alerts', 'Show me near-expiry products']
-    };
-  }
-
-  if (lowerMsg.includes('revenue') || lowerMsg.includes('sales today') || lowerMsg.includes('how much') || lowerMsg.includes('earnings')) {
-    return {
-      text: `💰 **Revenue Summary for ${settings.store.name}:**\n\n• **Today's Sales:** ${formatCurrency(stats.todaySalesRevenue, currency)} (${stats.todaySalesCount} orders)\n• **Total Recorded Revenue:** ${formatCurrency(totalRevenue, currency)} across ${sales.length} invoices\n• **Average Ticket Size:** ${formatCurrency(sales.length ? totalRevenue / sales.length : 0, currency)}\n• **Inventory Valuation (at cost):** ${formatCurrency(stats.inventoryValuation, currency)}\n\n📊 For monthly trends and category-wise breakdown, navigate to **Sales Analytics**.`,
-      type: 'info',
-      suggestions: ['Show me top-selling products', 'Which products are low in stock?', 'Show me monthly revenue trends']
-    };
-  }
-
-  if (lowerMsg.includes('supplier') || lowerMsg.includes('vendor') || lowerMsg.includes('lead time')) {
-    const lines = [
-      `🚛 **Active Supplier Network (${suppliers.length} Vendors):**\n`,
-      ...suppliers.slice(0, 4).map(s =>
-        `• **${s.name}**\n  Contact: ${s.contactPerson} | Lead Time: ${s.leadTime} days | ${s.phone}`
-      ),
-      `\n📋 Manage supplier profiles and issue POs from the **Suppliers** and **Purchase Orders** modules.`
-    ];
-    return {
-      text: lines.join('\n'),
-      type: 'info',
-      suggestions: ['Which products should I reorder?', 'Show me pending purchase orders', 'Show me low stock items']
-    };
-  }
-
-  if (lowerMsg.includes('purchase order') || lowerMsg.includes('pending') || lowerMsg.includes('po status') || lowerMsg.includes('delivery')) {
-    const pending = purchaseOrders.filter(po => po.status === 'Pending' || po.status === 'Approved');
-    const lines = [
-      `📋 **Purchase Order Status:**\n`,
-      `• **Pending / Approved POs:** ${pending.length} awaiting delivery`,
-      ...pending.slice(0, 3).map(po =>
-        `  → ${po.poNumber} | ${po.supplierName} | ${formatCurrency(po.totalAmount, currency)} | Expected: ${po.expectedDelivery}`
-      ),
-      `\n📦 Navigate to **Purchase Orders** to approve, receive goods, or create new POs.`
-    ];
-    return {
-      text: lines.join('\n'),
-      type: 'info',
-      suggestions: ['Which products should I reorder?', 'Show me low stock items', 'Show my suppliers']
-    };
-  }
-
-  if (lowerMsg.includes('inventory') || lowerMsg.includes('total stock') || lowerMsg.includes('stock value') || lowerMsg.includes('valuation')) {
-    return {
-      text: `📦 **Inventory Overview for ${settings.store.name}:**\n\n• **Total SKUs:** ${stats.totalProducts} products in catalog\n• **Total Stock Units:** ${stats.totalInventoryQty.toLocaleString()} physical units\n• **Inventory Valuation (cost basis):** ${formatCurrency(stats.inventoryValuation, currency)}\n• **Potential Revenue (at retail price):** ${formatCurrency(stats.potentialRevenue, currency)}\n• **Low Stock SKUs:** ${stats.lowStockCount}\n• **Out of Stock SKUs:** ${stats.outOfStockCount}\n\nUse **Inventory** module to record Stock In, Stock Out, or run audit adjustments.`,
-      type: 'info',
-      suggestions: ['What are the low stock items?', 'Show me inventory valuation by category', 'Create purchase order']
-    };
-  }
-
-  if (lowerMsg.includes('forecast') || lowerMsg.includes('demand') || lowerMsg.includes('predict') || lowerMsg.includes('milk')) {
-    const milkProd = products.find(p => p.name.toLowerCase().includes('milk'));
-    if (milkProd) {
-      return {
-        text: `🧠 **AI Demand Forecast — ${milkProd.name}:**\n\n• **Current Stock:** ${milkProd.currentStock} units\n• **Current Demand Rate:** ~16–18 units/day (trending upward +14.5%)\n• **7-Day Projected Demand:** ~122 units\n• **15-Day Projected Demand:** ~268 units\n• **Safety Stock Recommended:** 32 units minimum\n• **Suggested Reorder Quantity:** +90 units from ${milkProd.supplierName}\n\n📈 **Model:** Ensemble Prophet + XGBoost (Demonstration Mode)\n\nNavigate to **AI Forecasting** for full day-by-day prediction charts and historical vs. predicted overlays.`,
-        type: 'info',
-        suggestions: ['How much milk should I reorder?', 'Show me expiry status for dairy', 'Show me all low stock items']
-      };
-    }
-    return {
-      text: `🧠 Navigate to the **AI Forecasting** module for detailed product-wise 7, 15, and 30-day demand predictions with historical vs. predicted charts and model performance metrics.`,
-      type: 'info',
-      suggestions: ['Show me low stock items', 'Show me top-selling products']
-    };
-  }
-
-  if (lowerMsg.includes('help') || lowerMsg.includes('what can you') || lowerMsg.includes('what do you') || lowerMsg === '') {
-    return {
-      text: `👋 **Hello! I'm the Stockify AI Inventory Assistant.**\n\nI can help you with real-time insights from your store data. Try asking me:\n\n• 📦 "Which products are running low?"\n• 🛒 "What products should I reorder today?"\n• 🏆 "What are my top-selling products?"\n• ⚠️ "Which products are near expiry?"\n• 💰 "What is my total revenue?"\n• 🔮 "What is the expected demand for milk?"\n• 🚛 "Show me my supplier information"\n• 📋 "What is the status of my purchase orders?"\n\n*Note: This assistant uses live frontend data from your ${settings.store.name} inventory store.*`,
-      type: 'info',
-      suggestions: ['Which products are running low?', 'What are my top-selling products?', 'Which products are near expiry?', 'What is my total revenue?']
-    };
-  }
-
-  // Default fallback
-  return {
-    text: `🤔 I couldn't find a specific answer for **"${message}"**.\n\nI'm currently able to answer questions about:\n• Stock levels and low-stock alerts\n• Product demand forecasting\n• Revenue and sales performance\n• Expiry and shelf-life status\n• Purchase orders and suppliers\n\nTry rephrasing your query or use one of the quick suggestions below!`,
-    type: 'default',
-    suggestions: ['Which products are running low?', 'Show me top-selling products', 'Which items are near expiry?', 'What is my revenue today?']
-  };
-};
-
 export const AIAssistant = () => {
-  const appData = useApp();
-  const { products, sales, alerts, suppliers, purchaseOrders, settings, stats } = appData;
+  const { settings } = useApp();
 
   const INITIAL_MESSAGE = {
     id: 'welcome',
@@ -231,10 +39,18 @@ export const AIAssistant = () => {
     setInputText('');
     setIsTyping(true);
 
-    // Simulate AI thinking delay
-    await new Promise(res => setTimeout(res, 600 + Math.random() * 400));
+    let response;
 
-    const response = buildAIResponse(text, { products, sales, alerts, suppliers, purchaseOrders, settings, stats });
+    try {
+      const apiResponse = await assistantService.ask(text);
+      response = apiResponse.data;
+    } catch (error) {
+      response = {
+        text: '⚠️ I could not reach the business data service right now. Please try again in a moment.',
+        type: 'warning',
+        suggestions: ['What are my top-selling products?', 'Which products are low in stock?']
+      };
+    }
 
     const assistantMsg = {
       id: `ai-${Date.now()}`,
@@ -286,7 +102,7 @@ export const AIAssistant = () => {
     { icon: AlertTriangle, text: 'Which items are near expiry?' },
     { icon: Truck, text: 'Show me my supplier info' },
     { icon: Calendar, text: 'What is my total revenue?' },
-    { icon: Sparkles, text: 'Forecast demand for milk' }
+    { icon: Sparkles, text: 'Show me the demand forecast' }
   ];
 
   return (
@@ -300,11 +116,11 @@ export const AIAssistant = () => {
           <div>
             <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
               Stockify AI Assistant
-              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-400 uppercase tracking-wide flex items-center gap-0.5">
-                <Sparkles className="w-2.5 h-2.5" /> Demo Mode
+              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 uppercase tracking-wide flex items-center gap-0.5">
+                <Sparkles className="w-2.5 h-2.5" /> Data-Driven
               </span>
             </h2>
-            <p className="text-xs text-slate-400">Live inventory data • Natural language Q&A • Ready for GPT/Gemini backend</p>
+            <p className="text-xs text-slate-400">Live inventory data • Answers computed from your recorded business data</p>
           </div>
         </div>
         <button
@@ -433,7 +249,7 @@ export const AIAssistant = () => {
           </button>
         </div>
         <p className="text-[10px] text-slate-400 mt-1.5 px-1 text-center">
-          Powered by Stockify AI Demo Engine • Future integration: Google Gemini / OpenAI GPT-4o
+          Answers are computed from your recorded business data. No external AI provider is configured.
         </p>
       </div>
     </div>

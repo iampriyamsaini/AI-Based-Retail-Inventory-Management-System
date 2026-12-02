@@ -2,7 +2,7 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
-    Eye, EyeOff, Lock, Mail, User, Phone
+    Eye, EyeOff, Lock, Mail, User, Phone, Store, Building2
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -11,11 +11,14 @@ import {
     AuthField
 } from '../components/auth/AuthLayout';
 import {
-    getCountries,
-    getCountryCallingCode,
-    parsePhoneNumberFromString
+    getCountryCallingCode
 } from 'libphonenumber-js/max';
 import * as CountryFlags from 'country-flag-icons/react/3x2';
+import {
+    COUNTRY_OPTIONS,
+    validatePhoneWithCountry
+} from '../components/common/PhoneCountryInput';
+import { getDeviceTimezone } from '../utils/formatters';
 
 
 
@@ -25,17 +28,7 @@ export const Register = () => {
     const navigate = useNavigate();
 
 
-    const countryNames = new Intl.DisplayNames(['en'], {
-        type: 'region'
-    });
-
-    const countries = getCountries()
-        .map(country => ({
-            code: country,
-            name: countryNames.of(country),
-            callingCode: getCountryCallingCode(country)
-        }))
-        .sort((a, b) => a.name.localeCompare(b.name));
+    const countries = COUNTRY_OPTIONS;
 
 
 
@@ -44,9 +37,23 @@ export const Register = () => {
         fullName: '',
         email: '',
         phone: '',
+        businessName: '',
+        businessType: '',
         password: '',
         confirmPassword: ''
     });
+
+    const businessTypes = [
+        'Grocery Store',
+        'Supermarket',
+        'General Store',
+        'Retail Shop',
+        'Electronics Store',
+        'Pharmacy / Medical',
+        'Restaurant / Cafe',
+        'Bakery',
+        'Other'
+    ];
 
     const [selectedCountry, setSelectedCountry] = useState('IN');
     const [isCountryOpen, setIsCountryOpen] = useState(false);
@@ -73,19 +80,13 @@ export const Register = () => {
 
 
 
-        const phoneNumber = parsePhoneNumberFromString(
+        const phoneValidation = validatePhoneWithCountry(
             form.phone,
             selectedCountry
         );
 
-        if (
-            !phoneNumber ||
-            !phoneNumber.isValid() ||
-            phoneNumber.country !== selectedCountry
-        ) {
-            setFormError(
-                'Please enter a valid phone number for the selected country.'
-            );
+        if (!phoneValidation.isValid) {
+            setFormError(phoneValidation.error);
             return;
         }
 
@@ -95,7 +96,7 @@ export const Register = () => {
 
         if (form.password !== form.confirmPassword) {
             setPasswordErrorType('mismatch');
-            setPasswordError('Password and Confirm Password didn’t match. Try again.');
+            setPasswordError('Passwords do not match.');
             return;
         }
 
@@ -119,7 +120,11 @@ export const Register = () => {
         try {
             const response = await register({
                 ...form,
-                phone: phoneNumber.number
+                phone: phoneValidation.e164,
+                // The phone number's calling code identifies the country, but a
+                // country can span several timezones — the device timezone is
+                // the accurate signal, with a country default as the fallback.
+                timezone: getDeviceTimezone()
             });
             const email = response.email || form.email;
 
@@ -239,6 +244,34 @@ export const Register = () => {
                         onChange={e => change('phone', e.target.value)}
                         required
                     />
+                </AuthField>
+
+                <AuthField label="Business Name" id="register-business-name">
+                    <Store className="w-4 h-4 text-slate-400 shrink-0" />
+                    <input
+                        id="register-business-name"
+                        type="text"
+                        autoComplete="organization"
+                        placeholder="Enter your business name"
+                        value={form.businessName}
+                        onChange={e => change('businessName', e.target.value)}
+                        required
+                    />
+                </AuthField>
+
+                <AuthField label="Business Type" id="register-business-type">
+                    <Building2 className="w-4 h-4 text-slate-400 shrink-0" />
+                    <select
+                        id="register-business-type"
+                        value={form.businessType}
+                        onChange={e => change('businessType', e.target.value)}
+                        required
+                    >
+                        <option value="" disabled>Select your business type</option>
+                        {businessTypes.map(type => (
+                            <option key={type} value={type}>{type}</option>
+                        ))}
+                    </select>
                 </AuthField>
 
                 <AuthField

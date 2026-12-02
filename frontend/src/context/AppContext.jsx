@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useLayoutEffect, useMemo } from 'react';
 import { initializeStorage, storageService } from '../services/storage';
 
 import {
@@ -6,20 +6,38 @@ import {
   supplierService,
   inventoryService,
   salesService,
+  returnsService,
   purchaseOrderService,
   alertService,
   wastageService,
   settingsService,
   storeSettingsService,
-  monthlyTargetService
+  monthlyTargetService,
+  categoriesService,
+  analyticsService
 } from '../services/api';
 
 import { useAuth } from './AuthContext';
+import { normalizeTheme, nextTheme } from '../utils/theme';
 
 const AppContext = createContext(null);
 
+// Display-only helper: category options are always shown A–Z (case-insensitive)
+// regardless of creation/modified time or backend order. It returns a new array
+// and never mutates the stored records.
+const sortCategoriesByName = (list) => (
+  Array.isArray(list)
+    ? [...list].sort((a, b) => (
+        String(a?.name ?? '')
+          .toLowerCase()
+          .localeCompare(String(b?.name ?? '').toLowerCase())
+      ))
+    : []
+);
+
+
 export const AppProvider = ({ children }) => {
-  const { user, authLoading } = useAuth();
+  const { user, authLoading, updateTheme } = useAuth();
 
   // 1. Initialize Storage once
   useEffect(() => {
@@ -27,22 +45,57 @@ export const AppProvider = ({ children }) => {
   }, []);
 
   // 2. Theme Management (Light / Dark)
-  const [theme, setTheme] = useState(() => {
-    return localStorage.getItem('stockify_theme') || 'light';
-  });
+  //
+  // The theme is an INDIVIDUAL user preference loaded from the authenticated
+  // user's own profile and saved back to their own account via PUT /auth/me.
+  // It is NEVER read from a single shared localStorage key: that previously
+  // leaked one account's theme into any other account signing in on the same
+  // browser (including within the same business).
+  //
+  // AppProvider only mounts once authentication has been established, so the
+  // authenticated user's saved theme is already known before the signed-in app
+  // is first displayed -- avoiding an incorrect-theme flash.
+  const [theme, setTheme] = useState(() => normalizeTheme(user?.theme));
 
+  // Reload the saved theme whenever a DIFFERENT account becomes the active
+  // user. Including the stored theme keeps the local state in sync after a
+  // successful save, while depending on the user id means a same-account
+  // profile refresh (e.g. editing the profile) never resets the selection.
   useEffect(() => {
+    setTheme(normalizeTheme(user?.theme));
+  }, [user?.id, user?.theme]);
+
+  // Reflect the active theme on <html>. A layout effect applies it before the
+  // browser paints, so a user whose saved theme is Dark never sees a light
+  // flash on refresh / login.
+  useLayoutEffect(() => {
     const root = document.documentElement;
+
     if (theme === 'dark') {
       root.classList.add('dark');
     } else {
       root.classList.remove('dark');
     }
-    localStorage.setItem('stockify_theme', theme);
   }, [theme]);
 
+  // On logout the provider unmounts; clear the in-memory theme styling so the
+  // next sign-in starts from the newly authenticated account's own preference.
+  useEffect(() => () => {
+    document.documentElement.classList.remove('dark');
+  }, []);
+
   const toggleTheme = () => {
-    setTheme(prev => (prev === 'light' ? 'dark' : 'light'));
+    const next = nextTheme(theme);
+
+    setTheme(next);
+
+    // Persist against THIS authenticated user only. The backend derives the
+    // account from the bearer token, so a failed save can never overwrite
+    // another user's preference -- it simply leaves this user's stored value
+    // unchanged.
+    if (typeof updateTheme === 'function') {
+      updateTheme(next).catch(() => {});
+    }
   };
 
   // 3. Actual authenticated user role
@@ -83,11 +136,16 @@ export const AppProvider = ({ children }) => {
   const [suppliers, setSuppliers] = useState([]);
   const [transactions, setTransactions] = useState([]);
   const [sales, setSales] = useState([]);
+  const [returns, setReturns] = useState([]);
   const [purchaseOrders, setPurchaseOrders] = useState([]);
   const [alerts, setAlerts] = useState(() => storageService.getAlerts());
   const [wastageRecords, setWastageRecords] = useState([]);
   const [settings, setSettings] = useState(() => storageService.getSettings());
   const [monthlyTargets, setMonthlyTargets] = useState({});
+  const [categories, setCategories] = useState([]);
+  // Refund-adjusted sales (Gross / Completed Refunds / Net Sales per period).
+  // Computed server-side so the Dashboard and Sales Analytics always agree.
+  const [salesSummary, setSalesSummary] = useState(null);
 
 
 
@@ -117,14 +175,17 @@ export const AppProvider = ({ children }) => {
         setSuppliers([]);
         setTransactions([]);
         setSales([]);
+        setReturns([]);
         setPurchaseOrders([]);
         setAlerts([]);
         setWastageRecords([]);
         setMonthlyTargets({});
+        setCategories([]);
+        setSalesSummary(null);
         return;
       }
 
-      const canManage = ['Admin', 'Manager'].includes(user.role);
+      const canManageTargets = ['Admin', 'Manager'].includes(user.role);
 
       try {
         const [
@@ -132,15 +193,19 @@ export const AppProvider = ({ children }) => {
           suppliersResponse,
           transactionsResponse,
           salesResponse,
+          returnsResponse,
           purchaseOrdersResponse,
-          alertsResponse
+          alertsResponse,
+          salesSummaryResponse
         ] = await Promise.all([
           productService.getAll(),
           supplierService.getAll(),
           inventoryService.getTransactions(),
           salesService.getAll(),
+          returnsService.getAll(),
           purchaseOrderService.getAll(),
-          alertService.getAll()
+          alertService.getAll(),
+          analyticsService.getSalesSummary()
         ]);
 
         if (!isActive) return;
@@ -149,8 +214,10 @@ export const AppProvider = ({ children }) => {
         setSuppliers(suppliersResponse.data);
         setTransactions(transactionsResponse.data);
         setSales(salesResponse.data);
+        setReturns(returnsResponse.data);
         setPurchaseOrders(purchaseOrdersResponse.data);
         setAlerts(alertsResponse.data);
+        setSalesSummary(salesSummaryResponse.data);
 
         console.log('Backend data loaded successfully.');
       } catch (error) {
@@ -160,29 +227,37 @@ export const AppProvider = ({ children }) => {
         }
       }
 
-      // Admin and Manager only
-      if (canManage) {
+      // Expiry & Wastage is fully accessible to Admin, Manager and Staff.
+      try {
+        const wastageResponse = await wastageService.getAll();
+
+        if (!isActive) return;
+
+        setWastageRecords(wastageResponse.data);
+      } catch (error) {
+        if (isActive) {
+          console.error('Failed to load wastage records:', error);
+        }
+      }
+
+      // Monthly targets remain owner/manager-level business information.
+      if (canManageTargets) {
         try {
-          const [wastageResponse, targetsResponse] = await Promise.all([
-            wastageService.getAll(),
-            monthlyTargetService.getAll()
-          ]);
+          const targetsResponse = await monthlyTargetService.getAll();
 
           if (!isActive) return;
 
-          setWastageRecords(wastageResponse.data);
           setMonthlyTargets(targetsResponse.data.monthlyTargets || {});
         } catch (error) {
           if (isActive) {
-            console.error('Failed to load management data:', error);
+            console.error('Failed to load monthly targets:', error);
           }
         }
       } else {
-        setWastageRecords([]);
         setMonthlyTargets({});
       }
 
-      // Store GST settings for authenticated users
+      // Load the real, business-scoped store profile and current user identity
       try {
         const storeSettingsResponse = await storeSettingsService.get();
 
@@ -192,12 +267,37 @@ export const AppProvider = ({ children }) => {
           ...prev,
           store: {
             ...prev.store,
-            taxRate: storeSettingsResponse.data.taxRate
+            ...storeSettingsResponse.data
+          },
+          currentUser: {
+            ...prev.currentUser,
+            id: user.id,
+            name: user.fullName || '',
+            email: user.email || '',
+            role: user.role || '',
+            phone: user.phone || '',
+            designation: user.jobDesignation || '',
+            department: user.department || '',
+            avatar: user.avatarUrl || '',
+            avatarUrl: user.avatarUrl || ''
           }
         }));
       } catch (error) {
         if (isActive) {
           console.error('Failed to load store settings:', error);
+        }
+      }
+
+      // Load business-scoped product categories (shared across modules)
+      try {
+        const categoriesResponse = await categoriesService.getAll();
+
+        if (isActive) {
+          setCategories(sortCategoriesByName(categoriesResponse.data));
+        }
+      } catch (error) {
+        if (isActive) {
+          console.error('Failed to load categories:', error);
         }
       }
     };
@@ -217,8 +317,102 @@ export const AppProvider = ({ children }) => {
 
 
 
-  // 7. POS Cart State
+  // 7. POS Cart State (persisted per authenticated user & business)
+  const getCartStorageKey = (u) =>
+    u?.id && u?.businessId ? `stockify_pos_cart_${u.businessId}_${u.id}` : null;
+
   const [cart, setCart] = useState([]);
+  // The storage key whose saved cart has already been loaded into React state.
+  // Saving is skipped until this matches the active key so a freshly mounted
+  // (or React StrictMode-remounted) effect can never wipe the saved cart
+  // before hydration has completed.
+  const [hydratedCartKey, setHydratedCartKey] = useState(null);
+
+  // Restore persisted cart when user/business changes (after authLoading resolves)
+  useEffect(() => {
+    if (authLoading) return;
+
+    const key = getCartStorageKey(user);
+    if (!key) {
+      setCart([]);
+      setHydratedCartKey(null);
+      return;
+    }
+
+    try {
+      const raw = localStorage.getItem(key);
+      const parsed = raw ? JSON.parse(raw) : [];
+      setCart(Array.isArray(parsed) ? parsed : []);
+    } catch {
+      setCart([]);
+    }
+    setHydratedCartKey(key);
+  }, [authLoading, user?.id, user?.businessId]);
+
+  // Persist cart changes only once the active key has been hydrated
+  useEffect(() => {
+    const key = getCartStorageKey(user);
+    if (!key || hydratedCartKey !== key) return;
+
+    try {
+      if (cart.length === 0) {
+        localStorage.removeItem(key);
+      } else {
+        localStorage.setItem(key, JSON.stringify(cart));
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [cart, hydratedCartKey, user?.id, user?.businessId]);
+
+  // Revalidate restored/active cart items against live product catalog
+  useEffect(() => {
+    if (!user || products.length === 0 || cart.length === 0) return;
+
+    let changed = false;
+    const nextCart = cart.map((item) => {
+      const live = products.find((p) => p.id === item.productId);
+      if (!live) {
+        if (!item.isUnavailable) {
+          changed = true;
+          return { ...item, isUnavailable: true, availableStock: 0 };
+        }
+        return item;
+      }
+
+      const nextPrice = Number(live.sellingPrice ?? item.sellingPrice);
+      const nextStock = Number(live.currentStock ?? 0);
+      const nextGst = live.gstRate;
+
+      if (
+        item.isUnavailable ||
+        item.sellingPrice !== nextPrice ||
+        item.availableStock !== nextStock ||
+        item.gstRate !== nextGst ||
+        item.name !== live.name ||
+        item.image !== live.image
+      ) {
+        changed = true;
+        return {
+          ...item,
+          isUnavailable: false,
+          name: live.name,
+          sku: live.sku,
+          sellingPrice: nextPrice,
+          purchasePrice: live.purchasePrice,
+          total: item.quantity * nextPrice,
+          availableStock: nextStock,
+          gstRate: nextGst,
+          image: live.image
+        };
+      }
+      return item;
+    });
+
+    if (changed) {
+      setCart(nextCart);
+    }
+  }, [products, user?.id]);
 
   const addToCart = (product) => {
     const currentInCart = cart.find(item => item.productId === product.id);
@@ -233,7 +427,13 @@ export const AppProvider = ({ children }) => {
       setCart(prev =>
         prev.map(item =>
           item.productId === product.id
-            ? { ...item, quantity: item.quantity + 1, total: (item.quantity + 1) * item.sellingPrice }
+            ? {
+                ...item,
+                quantity: item.quantity + 1,
+                total: (item.quantity + 1) * item.sellingPrice,
+                availableStock: product.currentStock,
+                isUnavailable: false
+              }
             : item
         )
       );
@@ -249,7 +449,9 @@ export const AppProvider = ({ children }) => {
           quantity: 1,
           total: product.sellingPrice,
           availableStock: product.currentStock,
-          image: product.image
+          gstRate: product.gstRate,
+          image: product.image,
+          isUnavailable: false
         }
       ]);
     }
@@ -259,22 +461,25 @@ export const AppProvider = ({ children }) => {
 
   const updateCartQty = (productId, newQty) => {
     const p = products.find(prod => prod.id === productId);
-    const maxStock = p ? p.currentStock : 999;
+    const maxStock = p ? Number(p.currentStock ?? 0) : 0;
 
     if (newQty <= 0) {
       removeFromCart(productId);
       return;
     }
 
-    if (newQty > maxStock) {
-      addToast(`Only ${maxStock} units available in stock.`, 'warning');
-      newQty = maxStock;
-    }
-
+    // Never silently clamp to maxStock: the entered quantity is preserved so
+    // the POS page can show a single inline error and block checkout until it
+    // is corrected. No duplicate toast is raised here.
     setCart(prev =>
       prev.map(item =>
         item.productId === productId
-          ? { ...item, quantity: newQty, total: newQty * item.sellingPrice }
+          ? {
+              ...item,
+              quantity: newQty,
+              total: newQty * item.sellingPrice,
+              availableStock: p ? maxStock : item.availableStock
+            }
           : item
       )
     );
@@ -284,15 +489,37 @@ export const AppProvider = ({ children }) => {
     setCart(prev => prev.filter(item => item.productId !== productId));
   };
 
-  const clearCart = () => setCart([]);
+  const clearCart = () => {
+    setCart([]);
+    const key = getCartStorageKey(user);
+    if (key) {
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        // Ignore storage error
+      }
+    }
+  };
 
   // 8. CRUD Actions & Stock Updates
+
+  const refreshCategories = async () => {
+    try {
+      const catRes = await categoriesService.getAll();
+      if (Array.isArray(catRes.data)) {
+        setCategories(sortCategoriesByName(catRes.data));
+      }
+    } catch {
+      // Ignore secondary category refresh error
+    }
+  };
 
   // Product Actions
   const addProduct = async (productData) => {
     try {
       const res = await productService.create(productData);
       setProducts(prev => [res.data, ...prev]);
+      await refreshCategories();
       addToast(`Product "${res.data.name}" created successfully.`, 'success');
       return res.data;
     } catch (err) {
@@ -305,6 +532,7 @@ export const AppProvider = ({ children }) => {
     try {
       const res = await productService.update(id, updates);
       setProducts(prev => prev.map(p => (p.id === id ? res.data : p)));
+      await refreshCategories();
       addToast(`Product "${res.data.name}" updated successfully.`, 'success');
       return res.data;
     } catch (err) {
@@ -315,8 +543,11 @@ export const AppProvider = ({ children }) => {
 
   const deleteProduct = async (id) => {
     try {
-      await productService.delete(id);
+      const res = await productService.delete(id);
       setProducts(prev => prev.filter(p => p.id !== id));
+      if (res?.data?.removedCategory) {
+        await refreshCategories();
+      }
       addToast('Product removed successfully.', 'info');
     } catch (err) {
       addToast(err.message || 'Failed to delete product', 'error');
@@ -367,7 +598,7 @@ export const AppProvider = ({ children }) => {
         productId,
         quantity,
         reason,
-        performedBy: `${currentRole} (${settings.currentUser.name})`
+        performedBy: `${currentRole} (${user?.fullName || 'Unknown'})`
       });
 
       const [productsResponse, transactionsResponse] = await Promise.all([
@@ -392,7 +623,7 @@ export const AppProvider = ({ children }) => {
         productId,
         quantity,
         reason,
-        performedBy: `${currentRole} (${settings.currentUser.name})`
+        performedBy: `${currentRole} (${user?.fullName || 'Unknown'})`
       });
 
       const [productsResponse, transactionsResponse] = await Promise.all([
@@ -417,7 +648,7 @@ export const AppProvider = ({ children }) => {
         productId,
         updatedQuantity,
         reason,
-        performedBy: `${currentRole} (${settings.currentUser.name})`
+        performedBy: `${currentRole} (${user?.fullName || 'Unknown'})`
       });
 
       const [productsResponse, transactionsResponse] = await Promise.all([
@@ -465,6 +696,8 @@ export const AppProvider = ({ children }) => {
       setProducts(productsResponse.data);
       setTransactions(transactionsResponse.data);
 
+      await refreshSalesSummary();
+
       addToast(`Sale #${saleResponse.data.invoiceNumber} completed successfully!`, 'success');
     } catch (refreshError) {
       console.error('Sale completed, but data refresh failed:', refreshError);
@@ -478,6 +711,136 @@ export const AppProvider = ({ children }) => {
     return saleResponse.data;
   };
 
+
+
+
+
+  // Sales Return Operations
+
+  // Re-pull the refund-adjusted sales figures. Called after any action that
+  // changes gross sales, completed refunds or wastage so the Dashboard and
+  // Sales Analytics stay in step.
+  const refreshSalesSummary = async () => {
+    try {
+      const response = await analyticsService.getSalesSummary();
+      setSalesSummary(response.data);
+    } catch (error) {
+      console.error('Failed to refresh the sales summary:', error);
+    }
+  };
+
+  const createReturn = async (returnPayload) => {
+    let returnResponse;
+
+    try {
+      returnResponse = await returnsService.createReturn(returnPayload);
+    } catch (err) {
+      const detail = err.response?.data?.detail;
+      addToast(
+        typeof detail === 'string'
+          ? detail
+          : detail?.[0]?.msg || err.message || 'Failed to create return',
+        'error'
+      );
+      throw err;
+    }
+
+    // Refresh the entities a return can change: the return ledger, the
+    // affected product stock levels and the stock movement transactions.
+    try {
+      const [returnsResponse, productsResponse, transactionsResponse] = await Promise.all([
+        returnsService.getAll(),
+        productService.getAll(),
+        inventoryService.getTransactions()
+      ]);
+
+      setReturns(returnsResponse.data);
+      setProducts(productsResponse.data);
+      setTransactions(transactionsResponse.data);
+
+      addToast(`Return ${returnResponse.data.id} recorded successfully.`, 'success');
+    } catch (refreshError) {
+      console.error('Return created, but data refresh failed:', refreshError);
+      addToast('Return recorded, but data refresh failed. Please reload the page.', 'warning');
+    }
+
+    return returnResponse.data;
+  };
+
+  // Physical receipt + inspection. Inventory only moves here: sellable units
+  // are added back, damaged units are sent to Wastage Records.
+  const receiveReturn = async (returnId, payload) => {
+    let receiptResponse;
+
+    try {
+      receiptResponse = await returnsService.receiveReturn(returnId, payload);
+    } catch (err) {
+      const detail = err.response?.data?.detail;
+      addToast(
+        typeof detail === 'string'
+          ? detail
+          : detail?.[0]?.msg || err.message || 'Failed to record received products',
+        'error'
+      );
+      throw err;
+    }
+
+    try {
+      const canReadWastage = ['Admin', 'Manager', 'Staff'].includes(currentRole);
+
+      const requests = [
+        returnsService.getAll(),
+        productService.getAll(),
+        inventoryService.getTransactions()
+      ];
+
+      if (canReadWastage) {
+        requests.push(wastageService.getAll());
+      }
+
+      const results = await Promise.all(requests);
+
+      setReturns(results[0].data);
+      setProducts(results[1].data);
+      setTransactions(results[2].data);
+
+      if (canReadWastage && results[3]) {
+        setWastageRecords(results[3].data);
+      }
+
+      await refreshSalesSummary();
+
+      addToast(`Received products for ${returnId} recorded successfully.`, 'success');
+    } catch (refreshError) {
+      console.error('Return received, but data refresh failed:', refreshError);
+      addToast('Return received, but data refresh failed. Please reload the page.', 'warning');
+    }
+
+    return receiptResponse.data;
+  };
+
+  const updateRefundStatus = async (returnId, refundStatus, notes) => {
+    try {
+      const res = await returnsService.updateRefundStatus(returnId, refundStatus, notes);
+
+      setReturns(prev => prev.map(r => (r.id === returnId ? res.data : r)));
+
+      // Completing (or reverting) a refund changes Net Sales for its period.
+      await refreshSalesSummary();
+
+      addToast(`Refund for ${returnId} marked as ${refundStatus}.`, 'info');
+      return res.data;
+    } catch (err) {
+      const detail = err.response?.data?.detail;
+      addToast(
+        typeof detail === 'string'
+          ? detail
+          : detail?.[0]?.msg || err.message || 'Failed to update refund status',
+        'error'
+      );
+      throw err;
+    }
+  };
 
 
 
@@ -511,9 +874,13 @@ export const AppProvider = ({ children }) => {
     }
   };
 
-  const receivePOItems = async (poId, receivedQuantities) => {
+  const receivePOItems = async (poId, receivedQuantities, manualItemResolutions = {}) => {
     try {
-      const res = await purchaseOrderService.receiveItems(poId, receivedQuantities);
+      const res = await purchaseOrderService.receiveItems(
+        poId,
+        receivedQuantities,
+        manualItemResolutions
+      );
 
       const [
         ordersResponse,
@@ -585,6 +952,62 @@ export const AppProvider = ({ children }) => {
     }
   };
 
+  const updateWastage = async (id, updates) => {
+    try {
+      const res = await wastageService.update(id, updates);
+
+      const { wastage, product, transaction } = res.data;
+
+      if (product) {
+        setProducts(prev => prev.map(p => (p.id === product.id ? product : p)));
+      }
+
+      if (transaction) {
+        setTransactions(prev => [transaction, ...prev]);
+      }
+
+      setWastageRecords(prev => prev.map(w => (w.id === id ? wastage : w)));
+
+      addToast('Wastage record updated. Stock adjusted.', 'info');
+
+      return wastage;
+    } catch (err) {
+      addToast(
+        err.response?.data?.detail || err.message || 'Failed to update wastage record',
+        'error'
+      );
+      throw err;
+    }
+  };
+
+  const deleteWastage = async (id) => {
+    try {
+      const res = await wastageService.remove(id);
+
+      const { product, transaction } = res.data;
+
+      if (product) {
+        setProducts(prev => prev.map(p => (p.id === product.id ? product : p)));
+      }
+
+      if (transaction) {
+        setTransactions(prev => [transaction, ...prev]);
+      }
+
+      setWastageRecords(prev => prev.filter(w => w.id !== id));
+
+      addToast('Wastage record deleted. Stock restored.', 'info');
+
+      return true;
+    } catch (err) {
+      addToast(
+        err.response?.data?.detail || err.message || 'Failed to delete wastage record',
+        'error'
+      );
+      throw err;
+    }
+  };
+
 
   // Settings
   const updateSettings = async (newSettings) => {
@@ -626,6 +1049,71 @@ export const AppProvider = ({ children }) => {
   };
 
 
+  // Full business/store profile update (Admin only, backend enforced)
+  const updateStoreProfile = async (storeProfile) => {
+    try {
+      const response = await storeSettingsService.updateStore(storeProfile);
+
+      setSettings(prev => ({
+        ...prev,
+        store: {
+          ...prev.store,
+          ...response.data
+        }
+      }));
+
+      addToast('Store configuration updated successfully.', 'success');
+      return response.data;
+    } catch (err) {
+      addToast(
+        err.response?.data?.detail ||
+          err.message ||
+          'Failed to update store configuration',
+        'error'
+      );
+      throw err;
+    }
+  };
+
+
+  // Categories (business-scoped, shared across Products / POS / Suppliers)
+  const addCategory = async (name) => {
+    try {
+      const response = await categoriesService.create(name);
+
+      setCategories(prev => {
+        if (prev.some(c => c.name.toLowerCase() === response.data.name.toLowerCase())) {
+          return prev;
+        }
+        return sortCategoriesByName([...prev, response.data]);
+      });
+
+      return response.data;
+    } catch (err) {
+      addToast(
+        err.response?.data?.detail || err.message || 'Failed to add category',
+        'error'
+      );
+      throw err;
+    }
+  };
+
+  const deleteCategory = async (categoryId) => {
+    try {
+      await categoriesService.remove(categoryId);
+      setCategories(prev => prev.filter(c => c.id !== categoryId));
+      addToast('Category deleted.', 'info');
+      return true;
+    } catch (err) {
+      addToast(
+        err.response?.data?.detail || err.message || 'Failed to delete category',
+        'error'
+      );
+      return false;
+    }
+  };
+
+
   // Monthly Target Operations
   const updateMonthlyTarget = async (month, target) => {
     try {
@@ -655,6 +1143,7 @@ export const AppProvider = ({ children }) => {
     setSuppliers(storageService.getSuppliers());
     setTransactions(storageService.getTransactions());
     setSales(storageService.getSales());
+    setReturns([]);
     setPurchaseOrders(storageService.getPurchaseOrders());
     setAlerts(storageService.getAlerts());
     setWastageRecords(storageService.getWastage());
@@ -674,52 +1163,10 @@ export const AppProvider = ({ children }) => {
     const lowStockCount = products.filter(p => Number(p.currentStock) > 0 && Number(p.currentStock) <= Number(p.minStockLevel)).length;
     const outOfStockCount = products.filter(p => Number(p.currentStock) === 0).length;
 
-    // Sales metrics
-    // Sales metrics
-    const now = new Date();
-
-    const getDateKey = (date) => [
-      date.getFullYear(),
-      String(date.getMonth() + 1).padStart(2, '0'),
-      String(date.getDate()).padStart(2, '0')
-    ].join('-');
-
-    const today = getDateKey(now);
-
-    const yesterdayDate = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate() - 1
-    );
-
-    const yesterday = getDateKey(yesterdayDate);
-
-    const todaySalesList = sales.filter(
-      s => s.date && s.date.startsWith(today)
-    );
-
-    const yesterdaySalesList = sales.filter(
-      s => s.date && s.date.startsWith(yesterday)
-    );
-
-    const todaySalesRevenue = todaySalesList.reduce(
-      (acc, s) => acc + Number(s.total || 0),
-      0
-    );
-
-    const yesterdaySalesRevenue = yesterdaySalesList.reduce(
-      (acc, s) => acc + Number(s.total || 0),
-      0
-    );
-
-    const todaySalesChange = yesterdaySalesRevenue > 0
-      ? ((todaySalesRevenue - yesterdaySalesRevenue) / yesterdaySalesRevenue) * 100
-      : null;
-
-    const totalSalesRevenue = sales.reduce(
-      (acc, s) => acc + Number(s.total || 0),
-      0
-    );
+    // Financial sales figures (Gross Sales / Completed Refunds / Net Sales /
+    // Wastage Loss per period) are computed server-side and exposed as
+    // `salesSummary`, so the Dashboard and Sales Analytics can never disagree
+    // and a pending or rejected refund never reduces revenue.
 
 
 
@@ -739,16 +1186,12 @@ export const AppProvider = ({ children }) => {
       totalInventoryQty,
       inventoryValuation,
       potentialRevenue,
-      todaySalesRevenue,
-      yesterdaySalesRevenue,
-      todaySalesChange,
-      totalSalesRevenue,
-      todaySalesCount: todaySalesList.length,
+      returnsCount: returns.length,
       lowStockCount,
       outOfStockCount,
       pendingPOs
     };
-  }, [products, sales, purchaseOrders]);
+  }, [products, returns, purchaseOrders]);
 
   return (
     <AppContext.Provider
@@ -776,6 +1219,11 @@ export const AppProvider = ({ children }) => {
         performStockAdjustment,
         sales,
         completeSale,
+        returns,
+        createReturn,
+        receiveReturn,
+        updateRefundStatus,
+        salesSummary,
         purchaseOrders,
         createPurchaseOrder,
         updatePOStatus,
@@ -784,11 +1232,18 @@ export const AppProvider = ({ children }) => {
         resolveAlert,
         wastageRecords,
         recordWastage,
+        updateWastage,
+        deleteWastage,
         settings,
         updateSettings,
         updateStoreTaxRate,
+        updateStoreProfile,
         monthlyTargets,
         updateMonthlyTarget,
+        categories,
+        addCategory,
+        deleteCategory,
+        refreshCategories,
         resetToFactoryMock,
         // POS Cart
         cart,

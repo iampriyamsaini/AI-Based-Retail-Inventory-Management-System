@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { formatCurrency, formatDateTime } from '../utils/formatters';
+import { resolveAssetUrl } from '../utils/media';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 import { EmptyState } from '../components/common/EmptyState';
@@ -13,7 +14,9 @@ import {
   Search,
   Filter,
   CheckCircle2,
-  AlertCircle
+  AlertCircle,
+  Package,
+  X
 } from 'lucide-react';
 
 export const Inventory = () => {
@@ -35,29 +38,42 @@ export const Inventory = () => {
   const [reasonInput, setReasonInput] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
-  const effectiveSearch = (search || globalSearchQuery).toLowerCase();
+  const effectiveSearch = String(search || globalSearchQuery || '').trim().toLowerCase();
 
   // Selected product object for current modal operation
   const activeProduct = products.find(p => p.id === selectedProductId) || products[0];
 
-  // Filtered inventory products
+  // Filtered inventory products (null/undefined-safe on all fields)
   const filteredProducts = useMemo(() => {
-    return products.filter((p) => {
+    return (products || []).filter((p) => {
+      if (!p) return false;
+      const name = String(p.name ?? '').toLowerCase();
+      const sku = String(p.sku ?? '').toLowerCase();
+      const category = String(p.category ?? '').toLowerCase();
       const matchSearch =
-        p.name.toLowerCase().includes(effectiveSearch) ||
-        p.sku.toLowerCase().includes(effectiveSearch);
+        !effectiveSearch ||
+        name.includes(effectiveSearch) ||
+        sku.includes(effectiveSearch) ||
+        category.includes(effectiveSearch);
       const matchCat = selectedCategory === 'All' || p.category === selectedCategory;
       return matchSearch && matchCat;
     });
   }, [products, effectiveSearch, selectedCategory]);
 
-  // Filtered transactions history
+  // Filtered transactions history (null/undefined-safe: POS/PO transactions may omit sku)
   const filteredTransactions = useMemo(() => {
-    return transactions.filter((tx) => {
+    return (transactions || []).filter((tx) => {
+      if (!tx) return false;
+      const productName = String(tx.productName ?? '').toLowerCase();
+      const sku = String(tx.sku ?? '').toLowerCase();
+      const reason = String(tx.reason ?? '').toLowerCase();
+      const performedBy = String(tx.performedBy ?? '').toLowerCase();
       const matchSearch =
-        tx.productName.toLowerCase().includes(effectiveSearch) ||
-        tx.sku.toLowerCase().includes(effectiveSearch) ||
-        tx.reason.toLowerCase().includes(effectiveSearch);
+        !effectiveSearch ||
+        productName.includes(effectiveSearch) ||
+        sku.includes(effectiveSearch) ||
+        reason.includes(effectiveSearch) ||
+        performedBy.includes(effectiveSearch);
       const matchType = historyTypeFilter === 'All' || tx.type === historyTypeFilter;
       return matchSearch && matchType;
     });
@@ -214,8 +230,18 @@ export const Inventory = () => {
             placeholder={activeTab === 'all' ? "Search SKU or product name..." : "Search product, SKU, or transaction reason..."}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="w-full pl-9 pr-4 py-2 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:border-blue-500"
+            className="w-full pl-9 pr-8 py-2 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:border-blue-500"
           />
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch('')}
+              aria-label="Clear inventory search"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
         {activeTab === 'all' ? (
@@ -227,9 +253,11 @@ export const Inventory = () => {
               className="bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-300 rounded-xl px-3 py-2 focus:outline-none focus:border-blue-500"
             >
               <option value="All">All Categories</option>
-              {Array.from(new Set(products.map(p => p.category))).map(cat => (
-                <option key={cat} value={cat}>{cat}</option>
-              ))}
+              {Array.from(new Set((products || []).map(p => p?.category).filter(Boolean)))
+                .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))
+                .map(cat => (
+                  <option key={cat} value={cat}>{cat}</option>
+                ))}
             </select>
           </div>
         ) : (
@@ -272,16 +300,22 @@ export const Inventory = () => {
                     <tr key={p.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors">
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-3">
-                          <img
-                            src={p.image}
-                            alt={p.name}
-                            className="w-9 h-9 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
-                          />
+                          {p.image ? (
+                            <img
+                              src={resolveAssetUrl(p.image)}
+                              alt={p.name || 'Product'}
+                              className="w-9 h-9 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-800 ring-1 ring-slate-200 dark:ring-slate-700 flex items-center justify-center shrink-0">
+                              <Package className="w-4 h-4 text-slate-400" />
+                            </div>
+                          )}
                           <div className="min-w-0">
                             <span className="font-bold text-slate-900 dark:text-white block truncate max-w-xs">
-                              {p.name}
+                              {p.name || 'Unnamed Product'}
                             </span>
-                            <span className="font-mono text-[10px] text-slate-400">SKU: {p.sku}</span>
+                            <span className="font-mono text-[10px] text-slate-400">SKU: {p.sku || '—'}</span>
                           </div>
                         </div>
                       </td>
@@ -341,6 +375,27 @@ export const Inventory = () => {
               </tbody>
             </table>
           </div>
+          {filteredProducts.length === 0 && (
+            <EmptyState
+              icon={Boxes}
+              title="No matching inventory items"
+              description={effectiveSearch || selectedCategory !== 'All' ? "No products match your current search or category filter." : "No products in inventory yet."}
+              action={
+                (search || selectedCategory !== 'All') ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearch('');
+                      setSelectedCategory('All');
+                    }}
+                    className="px-4 py-2 text-xs font-semibold text-blue-600 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 rounded-xl transition-colors"
+                  >
+                    Clear Search & Filters
+                  </button>
+                ) : null
+              }
+            />
+          )}
         </div>
       ) : (
         /* History Audit Trail Tab */
@@ -361,12 +416,12 @@ export const Inventory = () => {
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-700 dark:text-slate-300">
                 {filteredTransactions.map((tx) => (
                   <tr key={tx.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors">
-                    <td className="py-3 px-4 font-mono text-slate-500">{tx.date}</td>
+                    <td className="py-3 px-4 font-mono text-slate-500">{formatDateTime(tx.date)}</td>
                     <td className="py-3 px-4">
                       <span className="font-bold text-slate-900 dark:text-white block truncate max-w-xs">
-                        {tx.productName}
+                        {tx.productName || 'Unknown Product'}
                       </span>
-                      <span className="font-mono text-[10px] text-slate-400">{tx.sku}</span>
+                      <span className="font-mono text-[10px] text-slate-400">{tx.sku || '—'}</span>
                     </td>
                     <td className="py-3 px-4">
                       <Badge size="sm">{tx.type}</Badge>
@@ -402,6 +457,27 @@ export const Inventory = () => {
               </tbody>
             </table>
           </div>
+          {filteredTransactions.length === 0 && (
+            <EmptyState
+              icon={History}
+              title="No matching inventory transactions"
+              description={effectiveSearch || historyTypeFilter !== 'All' ? "No audit trail records match your current search or type filter." : "No stock movements recorded yet."}
+              action={
+                (search || historyTypeFilter !== 'All') ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearch('');
+                      setHistoryTypeFilter('All');
+                    }}
+                    className="px-4 py-2 text-xs font-semibold text-blue-600 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 rounded-xl transition-colors"
+                  >
+                    Clear Search & Filters
+                  </button>
+                ) : null
+              }
+            />
+          )}
         </div>
       )}
 

@@ -1,40 +1,50 @@
-import React, { useState, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
-import { formatCurrency, formatDateTime } from '../utils/formatters';
+import { useAuth } from '../context/AuthContext';
+import { PhoneCountryInput, validatePhoneWithCountry } from '../components/common/PhoneCountryInput';
+import { formatCurrency } from '../utils/formatters';
 import { Modal } from '../components/common/Modal';
-import { Badge } from '../components/common/Badge';
+import { InvoiceDocument } from '../components/common/InvoiceDocument';
 import {
-  Search,
   ShoppingCart,
   Plus,
   Minus,
   Trash2,
   Receipt,
-  User,
   CreditCard,
   Banknote,
   Smartphone,
   Printer,
-  CheckCircle2,
   AlertCircle,
   ScanBarcode,
-  PackageOpen
+  PackageOpen,
+  ClipboardList
 } from 'lucide-react';
-import { INITIAL_CATEGORIES } from '../data/mockData';
+import { resolveAssetUrl } from '../utils/media';
+import { CartQuantityInput } from '../components/pos/CartQuantityInput';
 
 export const POS = () => {
-  const { products, cart, addToCart, updateCartQty, removeFromCart, clearCart, completeSale, settings } = useApp();
+  const { products, cart, addToCart, updateCartQty, removeFromCart, clearCart, completeSale, settings, categories, sales, addToast } = useApp();
+  const { user } = useAuth();
+  const navigate = useNavigate();
+
+  // Purchase price is cost-sensitive and only shown to roles permitted to see it.
+  const canSeeCost = user?.role === 'Admin' || user?.role === 'Manager';
+  const canCreatePO = user?.role === 'Admin' || user?.role === 'Manager';
 
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
-  const [customerName, setCustomerName] = useState('Walk-in Customer');
+  const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
+  const [customerAddress, setCustomerAddress] = useState('');
+  const [selectedCountry, setSelectedCountry] = useState('IN');
+  const [customerErrors, setCustomerErrors] = useState({});
+  const [detailsProduct, setDetailsProduct] = useState(null);
   const [discountPercent, setDiscountPercent] = useState(0);
-  const [taxPercent, setTaxPercent] = useState(settings.store.taxRate ?? 5);
-
-  useEffect(() => {
-    setTaxPercent(settings.store.taxRate ?? 5);
-  }, [settings.store.taxRate]);
+  // 'item' taxes each line at its product's own GST slab; a numeric value
+  // overrides every line with a single cashier-selected rate.
+  const [taxMode, setTaxMode] = useState('item');
 
   const [paymentMethod, setPaymentMethod] = useState('UPI (Google Pay / PhonePe)');
 
@@ -50,10 +60,44 @@ export const POS = () => {
         p.name.toLowerCase().includes(search.toLowerCase()) ||
         p.sku.toLowerCase().includes(search.toLowerCase()) ||
         (p.barcode && p.barcode.includes(search));
-      const matchCat = selectedCategory === 'All' || p.category === selectedCategory;
+      const matchCat =
+        selectedCategory === 'All' ||
+        String(p.category || '').trim().toLowerCase() === String(selectedCategory).trim().toLowerCase();
       return matchSearch && matchCat;
     });
   }, [products, search, selectedCategory]);
+
+  // Recent customers are derived from prior sales (newest first). Matching a
+  // typed phone number to one of them lets the saved address be restored.
+  const customerDirectory = useMemo(() => {
+    const map = new Map();
+
+    sales.forEach((sale) => {
+      const phone = sale?.customerPhone;
+
+      if (phone && !map.has(phone)) {
+        map.set(phone, sale);
+      }
+    });
+
+    return map;
+  }, [sales]);
+
+  // Auto-load the saved address for a returning customer. Only fills the
+  // field while it is empty so an address the cashier already typed is kept.
+  useEffect(() => {
+    if (!customerPhone) return;
+
+    const validation = validatePhoneWithCountry(customerPhone, selectedCountry);
+
+    if (!validation.isValid) return;
+
+    const match = customerDirectory.get(validation.e164);
+
+    if (match?.customerAddress) {
+      setCustomerAddress((prev) => (prev.trim() ? prev : match.customerAddress));
+    }
+  }, [customerPhone, selectedCountry, customerDirectory]);
 
   // Cart Calculations
   const subtotal = useMemo(() => {
@@ -64,21 +108,135 @@ export const POS = () => {
     return (subtotal * Number(discountPercent)) / 100;
   }, [subtotal, discountPercent]);
 
+  // Per-rate GST breakup mirroring the server's per-line calculation.
+  const taxGroups = useMemo(() => {
+    const discountFactor = 1 - Number(discountPercent) / 100;
+    const groups = {};
+
+    cart.forEach((item) => {
+      const lineTaxable = item.sellingPrice * item.quantity * discountFactor;
+      const rate = taxMode === 'item'
+        ? Number(item.gstRate ?? settings.store.taxRate ?? 5)
+        : Number(taxMode);
+
+      const group = groups[rate] || { rate, taxableAmount: 0, taxAmount: 0 };
+      group.taxableAmount += lineTaxable;
+      group.taxAmount += Math.round(lineTaxable * rate) / 100;
+      groups[rate] = group;
+    });
+
+    return Object.values(groups)
+      .map((group) => ({
+        rate: group.rate,
+        taxableAmount: Math.round(group.taxableAmount * 100) / 100,
+        taxAmount: Math.round(group.taxAmount * 100) / 100
+      }))
+      .sort((a, b) => a.rate - b.rate);
+  }, [cart, discountPercent, taxMode, settings.store.taxRate]);
+
   const taxableAmount = Math.max(0, subtotal - discountAmount);
-  const taxAmount = (taxableAmount * Number(taxPercent)) / 100;
+  const taxAmount = taxGroups.reduce((acc, group) => acc + group.taxAmount, 0);
   const finalTotal = taxableAmount + taxAmount;
+
+  // Per-item live stock validation (prevents overselling & handles restored cart items)
+  const cartValidation = useMemo(() => {
+    const itemErrors = {};
+    let hasErrors = false;
+
+    cart.forEach((item) => {
+      const liveProduct = products.find((p) => p.id === item.productId);
+
+      if (item.isUnavailable || (products.length > 0 && !liveProduct)) {
+        itemErrors[item.productId] = 'Product is no longer available in catalog. Please remove it from the cart.';
+        hasErrors = true;
+        return;
+      }
+
+      const liveStock = liveProduct ? Number(liveProduct.currentStock ?? 0) : Number(item.availableStock ?? 0);
+
+      if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
+        itemErrors[item.productId] = 'Quantity must be a whole number greater than 0.';
+        hasErrors = true;
+      } else if (item.quantity > liveStock) {
+        itemErrors[item.productId] = `Requested quantity exceeds available stock (${liveStock}). Please enter a quantity equal to or less than the available stock.`;
+        hasErrors = true;
+      }
+    });
+
+    return { itemErrors, hasErrors };
+  }, [cart, products]);
+
+  // Details modal derived stock figures
+  const detailsInCartQty = detailsProduct
+    ? (cart.find(c => c.productId === detailsProduct.id)?.quantity || 0)
+    : 0;
+  const detailsOutOfStock = detailsProduct ? detailsProduct.currentStock <= 0 : false;
+  const detailsCriticalOrOut = detailsProduct
+    ? Number(detailsProduct.currentStock || 0) <= Number(detailsProduct.minStockLevel || 0)
+    : false;
+  const detailsMaxReached = detailsProduct
+    ? detailsInCartQty >= detailsProduct.currentStock
+    : false;
+
+  const handleInitiatePOFromPOS = (product) => {
+    if (!canCreatePO) {
+      addToast('You do not have permission to create purchase orders. Only an Admin or Manager can perform this operation.', 'error');
+      return;
+    }
+    setDetailsProduct(null);
+    navigate('/purchase-orders', {
+      state: {
+        preselectProductId: product.id,
+        preselectSupplierId: product.supplierId || ''
+      }
+    });
+  };
 
   // Handle Checkout
   const handleCheckout = async () => {
     if (cart.length === 0) return;
+
+    // Defense in depth: the inline per-item error already blocks checkout, and
+    // the button is disabled. The backend independently revalidates stock.
+    if (cartValidation.hasErrors) {
+      return;
+    }
+
+    // Customer name, phone and address are all mandatory; validate before any
+    // request so no incomplete sale or inventory change can be created.
+    const trimmedName = customerName.trim();
+    const trimmedAddress = customerAddress.trim();
+    const phoneValidation = validatePhoneWithCountry(customerPhone, selectedCountry);
+    const errors = {};
+
+    if (!trimmedName) {
+      errors.customerName = 'Customer name is required';
+    }
+
+    if (!phoneValidation.isValid) {
+      errors.customerPhone = phoneValidation.error;
+    }
+
+    // At least one address line is required.
+    if (!trimmedAddress) {
+      errors.customerAddress = 'Customer address is required';
+    }
+
+    if (Object.keys(errors).length > 0) {
+      setCustomerErrors(errors);
+      return;
+    }
+
+    setCustomerErrors({});
     setIsProcessing(true);
 
     try {
       const invoiceNumber = `INV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
       const salePayload = {
         invoiceNumber,
-        customerName: customerName.trim() || 'Walk-in Customer',
-        customerPhone: customerPhone.trim() || '-',
+        customerName: trimmedName,
+        customerPhone: phoneValidation.e164,
+        customerAddress: trimmedAddress,
         items: cart.map(item => ({
           productId: item.productId,
           name: item.name,
@@ -89,18 +247,25 @@ export const POS = () => {
         subtotal,
         discountPercent: Number(discountPercent),
         discountAmount,
-        taxRate: Number(taxPercent),
         taxAmount,
         total: finalTotal,
         paymentMethod
       };
 
+      // A numeric selection sends an invoice-wide GST override; the default
+      // 'item' mode leaves every line on its own product slab.
+      if (taxMode !== 'item') {
+        salePayload.taxRate = Number(taxMode);
+      }
+
       const result = await completeSale(salePayload);
       setLastInvoice(result);
       setIsReceiptOpen(true);
       // Reset inputs
-      setCustomerName('Walk-in Customer');
+      setCustomerName('');
       setCustomerPhone('');
+      setCustomerAddress('');
+      setSelectedCountry('IN');
       setDiscountPercent(0);
     } catch (err) {
       console.error('Checkout error:', err);
@@ -158,16 +323,16 @@ export const POS = () => {
               >
                 All Items
               </button>
-              {INITIAL_CATEGORIES.map((cat) => (
+              {categories.map((cat) => (
                 <button
-                  key={cat}
-                  onClick={() => setSelectedCategory(cat)}
-                  className={`px-3 py-1.5 rounded-xl font-semibold whitespace-nowrap transition-colors ${selectedCategory === cat
+                  key={cat.id}
+                  onClick={() => setSelectedCategory(cat.name)}
+                  className={`px-3 py-1.5 rounded-xl font-semibold whitespace-nowrap transition-colors ${selectedCategory === cat.name
                     ? 'bg-blue-600 text-white'
                     : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200'
                     }`}
                 >
-                  {cat}
+                  {cat.name}
                 </button>
               ))}
             </div>
@@ -189,19 +354,35 @@ export const POS = () => {
                 return (
                   <div
                     key={p.id}
-                    onClick={() => {
-                      if (!isOutOfStock && !isMaxReached) addToCart(p);
-                    }}
                     className={`bg-white dark:bg-slate-900 border rounded-2xl p-3 shadow-soft flex flex-col justify-between transition-all select-none ${isOutOfStock
-                      ? 'opacity-50 cursor-not-allowed border-slate-200 dark:border-slate-800'
+                      ? 'opacity-50 border-slate-200 dark:border-slate-800'
                       : isMaxReached
-                        ? 'border-amber-300 dark:border-amber-800 cursor-not-allowed'
-                        : 'hover:border-blue-500 cursor-pointer hover:shadow-md border-slate-200 dark:border-slate-800 active:scale-98'
+                        ? 'border-amber-300 dark:border-amber-800'
+                        : 'hover:border-blue-500 hover:shadow-md border-slate-200 dark:border-slate-800'
                       }`}
                   >
                     <div>
-                      <div className="relative h-24 rounded-xl overflow-hidden mb-2 bg-slate-100 dark:bg-slate-800">
-                        <img src={p.image} alt={p.name} className="w-full h-full object-cover" />
+                      {/* Image and name open product details (never add to cart). */}
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => setDetailsProduct(p)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setDetailsProduct(p);
+                          }
+                        }}
+                        title="View product details"
+                        className="relative h-24 rounded-xl overflow-hidden mb-2 bg-slate-100 dark:bg-slate-800 cursor-pointer"
+                      >
+                        {p.image ? (
+                          <img src={resolveAssetUrl(p.image)} alt={p.name} className="w-full h-full object-contain" />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center">
+                            <PackageOpen className="w-6 h-6 text-slate-300 dark:text-slate-600" />
+                          </div>
+                        )}
                         <span
                           className={`absolute top-1.5 right-1.5 text-[9px] font-extrabold px-1.5 py-0.5 rounded-md text-white ${p.currentStock === 0
                             ? 'bg-rose-600'
@@ -219,27 +400,36 @@ export const POS = () => {
                         )}
                       </div>
 
-                      <span className="text-[9px] font-bold text-blue-600 dark:text-blue-400 uppercase tracking-tight block truncate">
+                      <span
+                        onClick={() => setDetailsProduct(p)}
+                        className="text-[9px] font-bold text-blue-600 dark:text-blue-400 uppercase tracking-tight block truncate cursor-pointer"
+                      >
                         {p.category}
                       </span>
-                      <h4 className="font-bold text-slate-900 dark:text-white text-xs line-clamp-2 mt-0.5 leading-snug">
+                      <h4
+                        onClick={() => setDetailsProduct(p)}
+                        className="font-bold text-slate-900 dark:text-white text-xs line-clamp-2 mt-0.5 leading-snug cursor-pointer hover:text-blue-600 dark:hover:text-blue-400"
+                      >
                         {p.name}
                       </h4>
                     </div>
 
-                    <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                    <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
                       <span className="text-xs font-extrabold text-slate-900 dark:text-white">
                         {formatCurrency(p.sellingPrice, settings.store.currency)}
                       </span>
                       <button
                         type="button"
+                        onClick={() => addToCart(p)}
                         disabled={isOutOfStock || isMaxReached}
-                        className={`p-1.5 rounded-lg text-white font-bold transition-colors ${isOutOfStock || isMaxReached
+                        title={isOutOfStock ? 'Out of stock' : isMaxReached ? 'Stock limit reached' : 'Add to Cart'}
+                        className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-white text-[10px] font-bold transition-colors ${isOutOfStock || isMaxReached
                           ? 'bg-slate-300 dark:bg-slate-700 cursor-not-allowed'
                           : 'bg-blue-600 hover:bg-blue-700'
                           }`}
                       >
                         <Plus className="w-3.5 h-3.5" />
+                        Add to Cart
                       </button>
                     </div>
                   </div>
@@ -266,32 +456,77 @@ export const POS = () => {
             )}
           </div>
 
-          {/* Customer Details Inputs */}
-          <div className="grid grid-cols-2 gap-2 text-xs">
+          {/* Customer Details Inputs (name, phone and address are mandatory).
+              Customer Name is ~2-3 characters narrower than the Phone Number
+              field (1fr vs 1.35fr) while both stay aligned and responsive. */}
+          <div className="grid grid-cols-[1fr_1.35fr] gap-2 text-xs">
             <div>
               <label className="text-[10px] font-bold text-slate-500 uppercase block mb-1">
-                Customer Name
+                Customer Name <span className="text-rose-500">*</span>
               </label>
               <input
                 type="text"
                 value={customerName}
-                onChange={(e) => setCustomerName(e.target.value)}
-                placeholder="Walk-in Customer"
-                className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:border-blue-500"
+                onChange={(e) => {
+                  setCustomerName(e.target.value);
+                  setCustomerErrors(prev => ({ ...prev, customerName: '' }));
+                }}
+                placeholder="Enter customer name"
+                className={`w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border rounded-xl focus:outline-none ${customerErrors.customerName
+                  ? 'border-rose-500 focus:border-rose-500'
+                  : 'border-slate-200 dark:border-slate-700 focus:border-blue-500'
+                  }`}
               />
+              {customerErrors.customerName && (
+                <p className="text-[10px] text-rose-500 mt-1">{customerErrors.customerName}</p>
+              )}
             </div>
             <div>
               <label className="text-[10px] font-bold text-slate-500 uppercase block mb-1">
-                Phone Number
+                Phone Number <span className="text-rose-500">*</span>
               </label>
-              <input
-                type="text"
+              <PhoneCountryInput
                 value={customerPhone}
-                onChange={(e) => setCustomerPhone(e.target.value)}
-                placeholder="+91..."
-                className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:border-blue-500"
+                onChange={(val) => {
+                  setCustomerPhone(val);
+                  setCustomerErrors(prev => ({ ...prev, customerPhone: '' }));
+                }}
+                countryCode={selectedCountry}
+                onCountryChange={(code) => {
+                  setSelectedCountry(code);
+                  setCustomerPhone('');
+                  setCustomerErrors(prev => ({ ...prev, customerPhone: '' }));
+                }}
+                placeholder="Enter phone number"
+                hasError={!!customerErrors.customerPhone}
               />
+              {customerErrors.customerPhone && (
+                <p className="text-[10px] text-rose-500 mt-1">{customerErrors.customerPhone}</p>
+              )}
             </div>
+          </div>
+
+          {/* Customer Address (mandatory: at least one line) */}
+          <div className="text-xs">
+            <label className="text-[10px] font-bold text-slate-500 uppercase block mb-1">
+              Customer Address <span className="text-rose-500">*</span>
+            </label>
+            <textarea
+              rows={2}
+              value={customerAddress}
+              onChange={(e) => {
+                setCustomerAddress(e.target.value);
+                setCustomerErrors(prev => ({ ...prev, customerAddress: '' }));
+              }}
+              placeholder="Street, city, state, PIN code"
+              className={`w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border rounded-xl focus:outline-none resize-none ${customerErrors.customerAddress
+                ? 'border-rose-500 focus:border-rose-500'
+                : 'border-slate-200 dark:border-slate-700 focus:border-blue-500'
+                }`}
+            />
+            {customerErrors.customerAddress && (
+              <p className="text-[10px] text-rose-500 mt-1">{customerErrors.customerAddress}</p>
+            )}
           </div>
 
           {/* Cart Item List */}
@@ -299,50 +534,66 @@ export const POS = () => {
             {cart.length === 0 ? (
               <div className="py-8 text-center text-slate-400 text-xs">
                 <ShoppingCart className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-600 mb-2" />
-                Cart is currently empty. Click on products to add items.
+                Cart is currently empty. Use the Add to Cart button to add items.
               </div>
             ) : (
-              cart.map((item) => (
-                <div key={item.productId} className="py-2.5 flex items-center justify-between gap-3 text-xs">
-                  <div className="min-w-0 flex-1">
-                    <h5 className="font-bold text-slate-900 dark:text-white truncate">{item.name}</h5>
-                    <span className="text-[10px] text-slate-400">
-                      {formatCurrency(item.sellingPrice, settings.store.currency)} each
-                    </span>
-                  </div>
+              cart.map((item) => {
+                const liveProduct = products.find(p => p.id === item.productId);
+                const liveStock = liveProduct ? Number(liveProduct.currentStock ?? 0) : Number(item.availableStock ?? 0);
+                const itemError = cartValidation.itemErrors[item.productId];
+                return (
+                  <div key={item.productId} className="py-2.5 space-y-1 text-xs">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <h5 className="font-bold text-slate-900 dark:text-white truncate">{item.name}</h5>
+                        <span className="text-[10px] text-slate-400">
+                          {formatCurrency(item.sellingPrice, settings.store.currency)} each • Stock: {liveStock}
+                        </span>
+                      </div>
 
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() => updateCartQty(item.productId, item.quantity - 1)}
-                      className="p-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-600 dark:text-slate-300"
-                    >
-                      <Minus className="w-3 h-3" />
-                    </button>
-                    <span className="w-6 text-center font-bold text-slate-900 dark:text-white">
-                      {item.quantity}
-                    </span>
-                    <button
-                      onClick={() => updateCartQty(item.productId, item.quantity + 1)}
-                      className="p-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-600 dark:text-slate-300"
-                    >
-                      <Plus className="w-3 h-3" />
-                    </button>
-                  </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => updateCartQty(item.productId, item.quantity - 1)}
+                          className="p-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-600 dark:text-slate-300"
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        <CartQuantityInput
+                          quantity={item.quantity}
+                          hasStockError={!!itemError}
+                          onCommit={(qty) => updateCartQty(item.productId, qty)}
+                        />
+                        <button
+                          onClick={() => updateCartQty(item.productId, item.quantity + 1)}
+                          disabled={item.quantity >= liveStock}
+                          className="p-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed text-slate-600 dark:text-slate-300"
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                      </div>
 
-                  <div className="text-right w-16">
-                    <span className="font-bold text-slate-900 dark:text-white block">
-                      {formatCurrency(item.sellingPrice * item.quantity, settings.store.currency)}
-                    </span>
-                  </div>
+                      <div className="text-right w-16">
+                        <span className="font-bold text-slate-900 dark:text-white block">
+                          {formatCurrency(item.sellingPrice * item.quantity, settings.store.currency)}
+                        </span>
+                      </div>
 
-                  <button
-                    onClick={() => removeFromCart(item.productId)}
-                    className="p-1 text-slate-400 hover:text-rose-600"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))
+                      <button
+                        onClick={() => removeFromCart(item.productId)}
+                        className="p-1 text-slate-400 hover:text-rose-600"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {itemError && (
+                      <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                        <AlertCircle className="w-3 h-3 shrink-0" />
+                        <span>{itemError}</span>
+                      </p>
+                    )}
+                  </div>
+                );
+              })
             )}
           </div>
 
@@ -374,12 +625,15 @@ export const POS = () => {
 
             <div className="flex items-center justify-between text-slate-500">
               <div className="flex items-center gap-1.5">
-                <span>GST Tax (%)</span>
+                <span>GST Tax</span>
                 <select
-                  value={taxPercent}
-                  disabled
+                  value={taxMode}
+                  onChange={(e) =>
+                    setTaxMode(e.target.value === 'item' ? 'item' : Number(e.target.value))
+                  }
                   className="px-1.5 py-0.5 bg-slate-100 dark:bg-slate-800 rounded border border-slate-200 dark:border-slate-700"
                 >
+                  <option value="item">Item rates</option>
                   <option value={0}>0%</option>
                   <option value={5}>5%</option>
                   <option value={12}>12%</option>
@@ -391,6 +645,19 @@ export const POS = () => {
                 + {formatCurrency(taxAmount, settings.store.currency)}
               </span>
             </div>
+
+            {taxGroups.length > 1 && (
+              <div className="pl-3 space-y-1 text-[11px] text-slate-400">
+                {taxGroups.map((group) => (
+                  <div key={group.rate} className="flex items-center justify-between">
+                    <span>
+                      GST {group.rate}% on {formatCurrency(group.taxableAmount, settings.store.currency)}
+                    </span>
+                    <span>+ {formatCurrency(group.taxAmount, settings.store.currency)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
 
             <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-sm font-extrabold text-slate-900 dark:text-white">
               <span>Final Total</span>
@@ -430,7 +697,7 @@ export const POS = () => {
           {/* Complete Sale Button */}
           <button
             onClick={handleCheckout}
-            disabled={cart.length === 0 || isProcessing}
+            disabled={cart.length === 0 || isProcessing || cartValidation.hasErrors}
             className="w-full py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-sm rounded-xl shadow-md transition-all active:scale-98 flex items-center justify-center gap-2"
           >
             <Receipt className="w-4 h-4" />
@@ -439,6 +706,139 @@ export const POS = () => {
         </div>
       </div>
 
+      {/* Product Details Modal (opened from the image/name; adds only via its button) */}
+      {detailsProduct && (
+        <Modal
+          isOpen={!!detailsProduct}
+          onClose={() => setDetailsProduct(null)}
+          title="Product Details"
+          subtitle={detailsProduct.name}
+          maxWidth="max-w-lg"
+        >
+          <div className="space-y-4 text-xs">
+            <div className="h-40 rounded-xl overflow-hidden bg-slate-100 dark:bg-slate-800 flex items-center justify-center">
+              {detailsProduct.image ? (
+                <img
+                  src={resolveAssetUrl(detailsProduct.image)}
+                  alt={detailsProduct.name}
+                  className="w-full h-full object-contain"
+                />
+              ) : (
+                <PackageOpen className="w-8 h-8 text-slate-300 dark:text-slate-600" />
+              )}
+            </div>
+
+            <div>
+              <span className="text-[10px] font-bold text-blue-600 dark:text-blue-400 uppercase tracking-tight">
+                {detailsProduct.category}
+              </span>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white mt-0.5">
+                {detailsProduct.name}
+              </h3>
+              {detailsProduct.description && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  {detailsProduct.description}
+                </p>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                <span className="text-[10px] font-bold text-slate-500 uppercase block">SKU</span>
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {detailsProduct.sku || '—'}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                <span className="text-[10px] font-bold text-slate-500 uppercase block">Barcode</span>
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {detailsProduct.barcode || '—'}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                <span className="text-[10px] font-bold text-slate-500 uppercase block">Available Stock</span>
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {detailsProduct.currentStock} units
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                <span className="text-[10px] font-bold text-slate-500 uppercase block">Reorder Level</span>
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {detailsProduct.minStockLevel} units
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                <span className="text-[10px] font-bold text-slate-500 uppercase block">Selling Price</span>
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {formatCurrency(detailsProduct.sellingPrice, settings.store.currency)}
+                </span>
+              </div>
+              {canSeeCost && (
+                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                  <span className="text-[10px] font-bold text-slate-500 uppercase block">Purchase Price</span>
+                  <span className="font-semibold text-slate-900 dark:text-white">
+                    {formatCurrency(detailsProduct.purchasePrice, settings.store.currency)}
+                  </span>
+                </div>
+              )}
+              <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                <span className="text-[10px] font-bold text-slate-500 uppercase block">GST Rate</span>
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {detailsProduct.gstRate ?? settings.store.taxRate ?? 5}%
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                <span className="text-[10px] font-bold text-slate-500 uppercase block">Supplier</span>
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {detailsProduct.supplierName || 'Direct Supplier'}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div>
+                <span className="text-[10px] font-bold text-slate-500 uppercase block">Price</span>
+                <span className="text-lg font-extrabold text-slate-900 dark:text-white">
+                  {formatCurrency(detailsProduct.sellingPrice, settings.store.currency)}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {detailsCriticalOrOut && (
+                  <button
+                    type="button"
+                    onClick={() => handleInitiatePOFromPOS(detailsProduct)}
+                    title={canCreatePO ? 'Create Purchase Order for this product' : 'Admin or Manager permission required'}
+                    className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-colors ${
+                      canCreatePO
+                        ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    <ClipboardList className="w-4 h-4" />
+                    Create Purchase Order
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    addToCart(detailsProduct);
+                    setDetailsProduct(null);
+                  }}
+                  disabled={detailsOutOfStock || detailsMaxReached}
+                  className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-bold transition-colors ${detailsOutOfStock || detailsMaxReached
+                    ? 'bg-slate-300 dark:bg-slate-700 cursor-not-allowed'
+                    : 'bg-blue-600 hover:bg-blue-700'
+                    }`}
+                >
+                  <Plus className="w-4 h-4" />
+                  Add to Cart
+                </button>
+              </div>
+            </div>
+          </div>
+        </Modal>
+      )}
+
       {/* Printable Receipt Modal */}
       {lastInvoice && (
         <Modal
@@ -446,74 +846,11 @@ export const POS = () => {
           onClose={() => setIsReceiptOpen(false)}
           title="Tax Invoice Generated"
           subtitle={`Invoice #${lastInvoice.invoiceNumber} recorded successfully`}
-          maxWidth="max-w-md"
+          maxWidth="max-w-5xl"
         >
-          <div id="printable-receipt" className="space-y-4 text-xs font-mono text-slate-800">
-            {/* Receipt Header */}
-            <div className="text-center pb-3 border-b border-dashed border-slate-300">
-              <h2 className="text-base font-extrabold uppercase tracking-wider">{settings.store.name}</h2>
-              <p className="text-[11px] text-slate-600">{settings.store.address}</p>
-              <p className="text-[11px] text-slate-600">GSTIN: {settings.store.gstNumber} | Phone: {settings.store.phone}</p>
-              <div className="mt-2 text-[10px] text-slate-500">
-                <span>Invoice: {lastInvoice.invoiceNumber}</span> • <span>Date: {lastInvoice.date}</span>
-              </div>
-            </div>
+          <InvoiceDocument invoice={lastInvoice} storeProfile={settings.store} />
 
-            {/* Customer Details */}
-            <div className="text-[11px] pb-2 border-b border-dashed border-slate-300">
-              <p>Customer: <strong>{lastInvoice.customerName}</strong></p>
-              <p>Contact: {lastInvoice.customerPhone}</p>
-              <p>Cashier: {lastInvoice.cashier}</p>
-              <p>Payment: {lastInvoice.paymentMethod}</p>
-            </div>
-
-            {/* Line Items */}
-            <div className="py-2 border-b border-dashed border-slate-300 space-y-1.5">
-              <div className="flex justify-between font-bold text-[11px]">
-                <span>Item</span>
-                <span>Qty x Price</span>
-                <span>Total</span>
-              </div>
-              {lastInvoice.items.map((item, idx) => (
-                <div key={idx} className="flex justify-between text-[11px]">
-                  <span className="truncate max-w-[150px]">{item.name}</span>
-                  <span>{item.quantity} x {item.price}</span>
-                  <span>{formatCurrency(item.total, settings.store.currency)}</span>
-                </div>
-              ))}
-            </div>
-
-            {/* Totals */}
-            <div className="py-2 border-b border-dashed border-slate-300 space-y-1 text-right text-[11px]">
-              <div className="flex justify-between">
-                <span>Subtotal:</span>
-                <span>{formatCurrency(lastInvoice.subtotal, settings.store.currency)}</span>
-              </div>
-              {lastInvoice.discountAmount > 0 && (
-                <div className="flex justify-between text-emerald-600 font-bold">
-                  <span>Discount:</span>
-                  <span>- {formatCurrency(lastInvoice.discountAmount, settings.store.currency)}</span>
-                </div>
-              )}
-              <div className="flex justify-between">
-                <span>Tax GST ({lastInvoice.taxRate}%):</span>
-                <span>+ {formatCurrency(lastInvoice.taxAmount, settings.store.currency)}</span>
-              </div>
-              <div className="flex justify-between font-bold text-sm pt-1 border-t border-slate-400">
-                <span>Grand Total:</span>
-                <span>{formatCurrency(lastInvoice.total, settings.store.currency)}</span>
-              </div>
-            </div>
-
-            {/* Footer */}
-            <div className="text-center text-[10px] text-slate-500 pt-2 space-y-1">
-              <p>{settings.store.receiptHeader}</p>
-              <p>{settings.store.receiptFooter}</p>
-              <p className="font-bold">*** Stockify AI Automated POS ***</p>
-            </div>
-          </div>
-
-          <div className="mt-6 flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+          <div className="print:hidden mt-6 flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
             <button
               onClick={() => setIsReceiptOpen(false)}
               className="px-4 py-2 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl"

@@ -14,11 +14,20 @@ import {
   Search,
   Filter,
   Layers,
-  History
+  History,
+  Pencil
 } from 'lucide-react';
 
 export const ExpiryManagement = () => {
-  const { products, wastageRecords, recordWastage, settings, globalSearchQuery } = useApp();
+  const {
+    products,
+    wastageRecords,
+    recordWastage,
+    updateWastage,
+    deleteWastage,
+    settings,
+    globalSearchQuery
+  } = useApp();
 
   const [activeTab, setActiveTab] = useState('inventory'); // 'inventory' | 'wastage'
   const [filterType, setFilterType] = useState('All'); // 'All' | 'Expired' | 'Near Expiry' | 'Good'
@@ -30,6 +39,15 @@ export const ExpiryManagement = () => {
   const [wastageQty, setWastageQty] = useState('');
   const [wastageReason, setWastageReason] = useState('Expired shelf life prior to retail sale');
   const [wastageError, setWastageError] = useState('');
+
+  // Edit / delete a manually recorded write-off
+  const [editingWastage, setEditingWastage] = useState(null);
+  const [editQty, setEditQty] = useState('');
+  const [editReason, setEditReason] = useState('');
+  const [editDisposal, setEditDisposal] = useState('');
+  const [editError, setEditError] = useState('');
+  const [deletingWastage, setDeletingWastage] = useState(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   const effectiveSearch = (search || globalSearchQuery).toLowerCase();
 
@@ -108,16 +126,71 @@ export const ExpiryManagement = () => {
     setIsWastageOpen(false);
   };
 
+  const handleOpenEditWastage = (record) => {
+    setEditingWastage(record);
+    setEditQty(String(record.quantity ?? ''));
+    setEditReason(record.reason || '');
+    setEditDisposal(record.disposalMethod || '');
+    setEditError('');
+  };
+
+  const handleConfirmEditWastage = async (e) => {
+    e.preventDefault();
+
+    const qty = Number(editQty);
+
+    if (!qty || qty <= 0) {
+      setEditError('Please enter a valid positive quantity.');
+      return;
+    }
+
+    try {
+      await updateWastage(editingWastage.id, {
+        quantity: qty,
+        reason: editReason,
+        disposalMethod: editDisposal
+      });
+      setEditingWastage(null);
+    } catch (err) {
+      setEditError(
+        err.response?.data?.detail || err.message || 'Failed to update wastage record.'
+      );
+    }
+  };
+
+  const handleConfirmDeleteWastage = async () => {
+    setDeleteBusy(true);
+
+    try {
+      await deleteWastage(deletingWastage.id);
+      setDeletingWastage(null);
+    } catch {
+      // The failure is already surfaced as a toast by the context action.
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
   const activeProduct = products.find(p => p.id === selectedProductId);
+
+  const editProduct = editingWastage
+    ? products.find(p => p.id === editingWastage.productId)
+    : null;
+
+  // The quantity already written off by this record can be restored, so the
+  // maximum write-off is the product's current stock plus this record's units.
+  const editMaxQuantity = editingWastage
+    ? Number(editProduct?.currentStock ?? 0) + Number(editingWastage.quantity || 0)
+    : 0;
 
   return (
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Shelf Life & Expiry Tracking</h2>
+          <h2 className="text-xl font-bold text-slate-900 dark:text-white">Shelf Life, Expiry &amp; Wastage</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Monitor perishable batches, proactively discount near-expiry items and write off wastage
+            Monitor perishable batches, proactively discount near-expiry items, and track wastage — including damaged sales returns
           </p>
         </div>
 
@@ -301,24 +374,70 @@ export const ExpiryManagement = () => {
                   <th className="py-3.5 px-4">Product Name</th>
                   <th className="py-3.5 px-4 text-center">Quantity Disposed</th>
                   <th className="py-3.5 px-4 text-right">Financial Loss</th>
+                  <th className="py-3.5 px-4">Source</th>
                   <th className="py-3.5 px-4">Disposal Reason</th>
                   <th className="py-3.5 px-4">Authorized By</th>
+                  <th className="py-3.5 px-4 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-700 dark:text-slate-300">
-                {wastageRecords.map((w) => (
-                  <tr key={w.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors">
-                    <td className="py-3 px-4 font-mono font-bold text-blue-600">{w.id}</td>
-                    <td className="py-3 px-4 font-mono text-slate-500">{w.date}</td>
-                    <td className="py-3 px-4 font-bold text-slate-900 dark:text-white">{w.productName}</td>
-                    <td className="py-3 px-4 text-center font-bold text-rose-600">{w.quantity} units</td>
-                    <td className="py-3 px-4 text-right font-extrabold text-rose-600">
-                      {formatCurrency(w.costLost, settings.store.currency)}
-                    </td>
-                    <td className="py-3 px-4 text-slate-600 dark:text-slate-400">{w.reason}</td>
-                    <td className="py-3 px-4 text-slate-500 font-medium">{w.authorizedBy}</td>
-                  </tr>
-                ))}
+                {wastageRecords.map((w) => {
+                  const isReturn = w.source === 'Sales Return' || !!w.returnId;
+
+                  return (
+                    <tr key={w.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors">
+                      <td className="py-3 px-4 font-mono font-bold text-blue-600">{w.id}</td>
+                      <td className="py-3 px-4 font-mono text-slate-500">{formatDate(w.date)}</td>
+                      <td className="py-3 px-4 font-bold text-slate-900 dark:text-white">{w.productName}</td>
+                      <td className="py-3 px-4 text-center font-bold text-rose-600">{w.quantity} units</td>
+                      <td className="py-3 px-4 text-right font-extrabold text-rose-600">
+                        {formatCurrency(w.costLost, settings.store.currency)}
+                      </td>
+                      <td className="py-3 px-4">
+                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                          isReturn
+                            ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300'
+                            : 'bg-amber-50 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                        }`}>
+                          {isReturn ? 'Damaged Return' : 'Expiry / Manual'}
+                        </span>
+                        {isReturn && w.returnId && (
+                          <span className="block text-[10px] text-slate-400 font-mono mt-0.5">
+                            {w.returnId}{w.invoiceNumber ? ` · ${w.invoiceNumber}` : ''}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-slate-600 dark:text-slate-400">{w.reason}</td>
+                      <td className="py-3 px-4 text-slate-500 font-medium">{w.authorizedBy}</td>
+                      <td className="py-3 px-4 text-right">
+                        {isReturn ? (
+                          <span className="text-[10px] text-slate-400 italic whitespace-nowrap">
+                            Managed by return
+                          </span>
+                        ) : (
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEditWastage(w)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-950 rounded-lg transition-colors"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeletingWastage(w)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-950 rounded-lg transition-colors"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -414,6 +533,141 @@ export const ExpiryManagement = () => {
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Edit Wastage Modal */}
+      <Modal
+        isOpen={!!editingWastage}
+        onClose={() => setEditingWastage(null)}
+        title="Edit Wastage Record"
+        subtitle={editingWastage ? `${editingWastage.id} · ${editingWastage.productName}` : ''}
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleConfirmEditWastage} className="space-y-4">
+          <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl text-[11px] text-slate-500 dark:text-slate-400">
+            Editing adjusts inventory by the difference only, so the recorded
+            write-off and its stock movement always stay in step.
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+              Product
+            </label>
+            <input
+              type="text"
+              value={editingWastage?.productName || ''}
+              readOnly
+              className="w-full px-3 py-2 text-xs bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-500"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+              Quantity Disposed * (Max: {editMaxQuantity})
+            </label>
+            <input
+              type="number"
+              min="1"
+              max={editMaxQuantity}
+              value={editQty}
+              onChange={(e) => setEditQty(e.target.value)}
+              className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+              Disposal Reason & Audit Justification
+            </label>
+            <input
+              type="text"
+              value={editReason}
+              onChange={(e) => setEditReason(e.target.value)}
+              className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+              Disposal Method
+            </label>
+            <input
+              type="text"
+              value={editDisposal}
+              onChange={(e) => setEditDisposal(e.target.value)}
+              className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          {editProduct && editQty && (
+            <div className="p-3 bg-rose-50 dark:bg-rose-950/40 rounded-xl text-xs text-rose-800 dark:text-rose-300">
+              Updated Financial Write-off Loss:{' '}
+              <strong className="text-rose-600 dark:text-rose-400">
+                {formatCurrency(Number(editQty) * Number(editProduct.purchasePrice), settings.store.currency)}
+              </strong>
+            </div>
+          )}
+
+          {editError && (
+            <div className="p-2.5 bg-rose-50 dark:bg-rose-950/50 text-rose-600 rounded-xl text-xs">
+              {editError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => setEditingWastage(null)}
+              className="px-4 py-2 text-xs text-slate-600 hover:bg-slate-100 rounded-xl"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-md transition-colors"
+            >
+              Save Changes
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Delete Wastage Modal */}
+      <Modal
+        isOpen={!!deletingWastage}
+        onClose={() => setDeletingWastage(null)}
+        title="Delete Wastage Record"
+        subtitle={deletingWastage ? `${deletingWastage.id} · ${deletingWastage.productName}` : ''}
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-4">
+          <p className="text-xs text-slate-600 dark:text-slate-300">
+            Deleting this record restores{' '}
+            <strong className="text-slate-900 dark:text-white">
+              {Number(deletingWastage?.quantity || 0)} units
+            </strong>{' '}
+            back into inventory and posts a reversing Stock In movement to the
+            audit ledger. This action cannot be undone.
+          </p>
+
+          <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => setDeletingWastage(null)}
+              className="px-4 py-2 text-xs text-slate-600 hover:bg-slate-100 rounded-xl"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={deleteBusy}
+              onClick={handleConfirmDeleteWastage}
+              className="px-5 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-60 rounded-xl shadow-md transition-colors"
+            >
+              {deleteBusy ? 'Deleting…' : 'Delete Record'}
+            </button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

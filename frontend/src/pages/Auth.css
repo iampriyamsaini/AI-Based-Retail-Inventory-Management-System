@@ -348,6 +348,26 @@
 .st-input input::placeholder {
   color: #93a3a8;
 }
+.st-input select {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: none;
+  outline: 0;
+  padding: 0 14px;
+  font: inherit;
+  color: var(--ink);
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+}
+.st-input select:invalid,
+.st-input select option[value=""] {
+  color: #93a3a8;
+}
 .st-prefix {
   padding: 0 12px;
   height: 60%;
@@ -405,6 +425,40 @@
   transform: translateY(-1px);
   box-shadow: 0 14px 28px rgba(16, 185, 129, 0.4);
 }
+/* Login: the "Forgot password?" text link sits immediately left of Sign In. */
+.st-submit-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 6px;
+}
+/* .st-submit-row .st-submit {
+  margin-top: 0;
+  width: auto;
+  flex: 1 1 auto;
+  min-width: 0;
+} */
+
+.st-submit-row .st-submit {
+  margin-top: 0;
+  width: 160px;
+  flex: 0 0 160px;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.st-auth a.st-forgot-link {
+  flex: 0 0 auto;
+  color: var(--err);
+  font:
+    700 13px Manrope,
+    sans-serif;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.st-auth a.st-forgot-link:hover {
+  text-decoration: underline;
+}
 .st-or {
   display: flex;
   align-items: center;
@@ -436,11 +490,13 @@
 .st-google:hover {
   border-color: var(--em);
 }
-.st-alt {
+
+.st-login-form .st-alt {
   text-align: center;
-  margin: 18px 0 0;
+  margin: 75px 0 0;
   color: var(--mute);
 }
+
 .st-auth a {
   color: var(--em-d);
   font-weight: 700;
@@ -466,6 +522,60 @@
   color: #166534;
   font-size: 13px;
   margin: 0 0 14px;
+}
+/* Pending-deletion warning: red background with contrasting dark-red text. */
+.st-warning {
+  padding: 10px 12px;
+  border-radius: 10px;
+  /* background: #e93737; */
+  color: #ea1a1a;
+  font-size: 13px;
+  margin: 0 0 14px;
+  font-weight: bold;
+}
+
+.st-recover-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: fit-content;
+  min-width: 220px;
+  padding: 0 28px;
+  height: 46px;
+  box-sizing: border-box;
+  border-radius: 13px;
+  border: 2px solid #3d9824;
+  background: linear-gradient(135deg, #67b930, #62a933);
+  color: #fff;
+  font:
+    700 15px Sora,
+    sans-serif;
+  text-decoration: none;
+  cursor: pointer;
+  box-shadow:
+    0 10px 24px rgba(16, 185, 129, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.3);
+  transition:
+    transform 0.15s,
+    box-shadow 0.15s;
+  margin: 0 auto 14px;
+}
+
+/* Keep the button's own colours when it is rendered as a link inside .st-auth */
+.st-auth a.st-recover-btn {
+  color: #fff;
+}
+
+.st-recover-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 14px 28px rgba(16, 185, 129, 0.4);
+  text-decoration: none;
+}
+
+.st-recover-btn:disabled {
+  opacity: 0.7;
+  cursor: default;
+  transform: none;
 }
 .st-auth button:focus-visible,
 .st-auth a:focus-visible {
@@ -846,4 +956,12 @@
   line-height: 1.5;
   margin-top: 8px;
   margin-bottom: 10px;
+}
+
+/* Forgot-password inbox note, shown on the OTP step only. Keeps the success
+   colour but is slightly smaller / lighter so the generic guidance stays
+   present without dominating the verification form. */
+.st-message.st-verify-success.st-verify-note {
+  font-size: 13px;
+  font-weight: 500;
 }

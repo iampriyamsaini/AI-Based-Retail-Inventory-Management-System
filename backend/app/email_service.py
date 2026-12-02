@@ -1,12 +1,15 @@
 
 import json
 import os
+from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
 from dotenv import load_dotenv
 
-load_dotenv()
+# Load backend/.env using an absolute path, independent of the CWD.
+ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
+load_dotenv(ENV_FILE)
 
 
 def send_email(to_email: str, subject: str, html_content: str, text_content: str):

@@ -1,4 +1,5 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
 import { formatCurrency, formatDate } from '../utils/formatters';
 import { Modal } from '../components/common/Modal';
@@ -16,11 +17,19 @@ import {
   Trash2,
   Calendar,
   AlertCircle,
-  Eye
+  Eye,
+  PackagePlus
 } from 'lucide-react';
+
+const GST_RATES = [0, 5, 12, 18, 28];
+
+const isManualLine = (item) =>
+  Boolean(item?.isManual) || String(item?.productId || '').startsWith('MANUAL-');
 
 export const PurchaseOrders = () => {
   const { purchaseOrders, suppliers, products, createPurchaseOrder, updatePOStatus, receivePOItems, settings, globalSearchQuery } = useApp();
+  const location = useLocation();
+  const navigate = useNavigate();
 
   const [search, setSearch] = useState('');
   const [selectedStatus, setSelectedStatus] = useState('All');
@@ -42,6 +51,9 @@ export const PurchaseOrders = () => {
 
   // Receive Stock state: map of productId -> quantity being received right now
   const [receiveInputs, setReceiveInputs] = useState({});
+  // Receive resolution per manual line id: { action, productId, sku, sellingPrice }
+  const [receiveResolutions, setReceiveResolutions] = useState({});
+  const [receiveError, setReceiveError] = useState('');
 
   const effectiveSearch = (search || globalSearchQuery).toLowerCase();
 
@@ -55,11 +67,26 @@ export const PurchaseOrders = () => {
     });
   }, [purchaseOrders, effectiveSearch, selectedStatus]);
 
-  // Handle Add Item to new PO
+  // Handle Add Item to new PO (existing catalog product)
   const handleAddItem = () => {
     setOrderItems(prev => [
       ...prev,
       { productId: products[0]?.id || '', quantity: 10, unitCost: products[0]?.purchasePrice || 50 }
+    ]);
+  };
+
+  // Handle Add a manually entered product (not yet in the catalog)
+  const handleAddManualItem = () => {
+    setOrderItems(prev => [
+      ...prev,
+      {
+        isManual: true,
+        name: '',
+        sku: '',
+        gstRate: settings.store.taxRate ?? 5,
+        quantity: 10,
+        unitCost: ''
+      }
     ]);
   };
 
@@ -88,6 +115,43 @@ export const PurchaseOrders = () => {
   const calculatedPOTotal = useMemo(() => {
     return orderItems.reduce((acc, item) => acc + (Number(item.quantity || 0) * Number(item.unitCost || 0)), 0);
   }, [orderItems]);
+
+  // Pre-open Create PO modal when launched from POS/Alerts for a specific product
+  useEffect(() => {
+    const preselectProductId = location.state?.preselectProductId;
+    if (!preselectProductId || products.length === 0) return;
+
+    const prod = products.find(p => p.id === preselectProductId);
+    const targetSupplierId = location.state?.preselectSupplierId || prod?.supplierId || suppliers[0]?.id || '';
+
+    const d = new Date();
+    d.setDate(d.getDate() + 4);
+    const localDate = [
+      d.getFullYear(),
+      String(d.getMonth() + 1).padStart(2, '0'),
+      String(d.getDate()).padStart(2, '0')
+    ].join('-');
+
+    const suggestedQty = prod
+      ? Math.max(10, Number(prod.minStockLevel || 10) * 2 - Number(prod.currentStock || 0))
+      : 25;
+
+    setSupplierId(targetSupplierId);
+    setExpectedDelivery(localDate);
+    setNotes(prod ? `Restock order for ${prod.name} (SKU: ${prod.sku})` : 'Store replenishment order');
+    setOrderItems([
+      {
+        productId: prod ? prod.id : preselectProductId,
+        quantity: suggestedQty,
+        unitCost: prod ? Number(prod.purchasePrice || 50) : 50
+      }
+    ]);
+    setFormError('');
+    setIsCreateOpen(true);
+
+    // Clear router state so a refresh won't unexpectedly re-open the modal
+    navigate(location.pathname, { replace: true, state: {} });
+  }, [location.state, products, suppliers, navigate, location.pathname]);
 
   const handleOpenCreate = () => {
     setSupplierId(suppliers[0]?.id || '');
@@ -171,14 +235,16 @@ export const PurchaseOrders = () => {
       return;
     }
 
-    const productIds = orderItems.map(item => item.productId);
+    const catalogIds = orderItems
+      .filter(item => !item.isManual)
+      .map(item => item.productId);
 
-    if (productIds.some(id => !id)) {
-      setFormError('Please select a product for every line item.');
+    if (catalogIds.some(id => !id)) {
+      setFormError('Please select a product for every catalog line item.');
       return;
     }
 
-    if (new Set(productIds).size !== productIds.length) {
+    if (new Set(catalogIds).size !== catalogIds.length) {
       setFormError('Duplicate products are not allowed in one purchase order.');
       return;
     }
@@ -186,13 +252,6 @@ export const PurchaseOrders = () => {
     const items = [];
 
     for (const item of orderItems) {
-      const prod = products.find(p => p.id === item.productId);
-
-      if (!prod) {
-        setFormError('One or more selected products could not be found.');
-        return;
-      }
-
       const quantity = Number(item.quantity);
       const unitCost = Number(item.unitCost);
 
@@ -221,14 +280,49 @@ export const PurchaseOrders = () => {
         return;
       }
 
-      items.push({
-        productId: item.productId,
-        name: prod.name,
-        quantity,
-        unitCost,
-        totalCost,
-        receivedQuantity: 0
-      });
+      if (item.isManual) {
+        const name = String(item.name || '').trim();
+
+        if (!name) {
+          setFormError('Enter a product name for every newly added line item.');
+          return;
+        }
+
+        const gstRate = Number(item.gstRate ?? 0);
+
+        if (!GST_RATES.includes(gstRate)) {
+          setFormError('GST rate must be 0, 5, 12, 18 or 28.');
+          return;
+        }
+
+        items.push({
+          isManual: true,
+          name,
+          sku: String(item.sku || '').trim() || null,
+          gstRate,
+          quantity,
+          unitCost,
+          totalCost,
+          receivedQuantity: 0
+        });
+      } else {
+        const prod = products.find(p => p.id === item.productId);
+
+        if (!prod) {
+          setFormError('One or more selected products could not be found.');
+          return;
+        }
+
+        items.push({
+          productId: item.productId,
+          isManual: false,
+          name: prod.name,
+          quantity,
+          unitCost,
+          totalCost,
+          receivedQuantity: 0
+        });
+      }
     }
 
     if (!Number.isFinite(calculatedPOTotal)) {
@@ -259,18 +353,85 @@ export const PurchaseOrders = () => {
   const handleOpenReceive = (po) => {
     setSelectedPO(po);
     const initialInputs = {};
+    const initialResolutions = {};
+
     po.items.forEach(item => {
       const remaining = Number(item.quantity) - Number(item.receivedQuantity || 0);
       initialInputs[item.productId] = remaining > 0 ? remaining : 0;
+
+      if (isManualLine(item)) {
+        initialResolutions[item.productId] = {
+          action: products.length > 0 ? 'link' : 'create',
+          productId: products[0]?.id || '',
+          sku: item.sku || '',
+          sellingPrice: item.unitCost
+        };
+      }
     });
+
     setReceiveInputs(initialInputs);
+    setReceiveResolutions(initialResolutions);
+    setReceiveError('');
     setIsReceiveOpen(true);
+  };
+
+  const handleResolutionChange = (lineId, field, value) => {
+    setReceiveResolutions(prev => ({
+      ...prev,
+      [lineId]: { ...prev[lineId], [field]: value }
+    }));
   };
 
   const handleConfirmReceive = async () => {
     if (!selectedPO) return;
-    await receivePOItems(selectedPO.id, receiveInputs);
-    setIsReceiveOpen(false);
+    setReceiveError('');
+
+    const resolutions = {};
+
+    for (const item of selectedPO.items) {
+      const quantity = Number(receiveInputs[item.productId] || 0);
+
+      if (!isManualLine(item) || quantity <= 0) continue;
+
+      const resolution = receiveResolutions[item.productId] || {};
+
+      if (resolution.action === 'link') {
+        if (!resolution.productId) {
+          setReceiveError('Select an existing product to link every new line item to.');
+          return;
+        }
+
+        resolutions[item.productId] = {
+          action: 'link',
+          productId: resolution.productId
+        };
+      } else if (resolution.action === 'create') {
+        if (!String(resolution.sku || '').trim()) {
+          setReceiveError('Enter a SKU to create a new catalog product for every new line item.');
+          return;
+        }
+
+        resolutions[item.productId] = {
+          action: 'create',
+          sku: String(resolution.sku).trim(),
+          sellingPrice: Number(resolution.sellingPrice)
+        };
+      } else {
+        setReceiveError('Choose how to resolve every new line item before receiving.');
+        return;
+      }
+    }
+
+    try {
+      await receivePOItems(selectedPO.id, receiveInputs, resolutions);
+      setIsReceiveOpen(false);
+    } catch (error) {
+      setReceiveError(
+        error.response?.data?.detail ||
+        error.message ||
+        'Failed to receive stock. Please try again.'
+      );
+    }
   };
 
   return (
@@ -460,18 +621,28 @@ export const PurchaseOrders = () => {
           <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
             {/* Header Row: Order Line Items + Column Headings */}
             <div className="flex items-center gap-2">
-              <div className="flex-1 flex items-center justify-between">
+              <div className="flex-1 flex items-center justify-between gap-2">
                 <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
                   Order Line Items
                 </label>
-                <button
-                  type="button"
-                  onClick={handleAddItem}
-                  className="text-xs font-semibold text-blue-600 hover:text-blue-700 dark:text-blue-400 inline-flex items-center gap-1"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Add Item
-                </button>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleAddItem}
+                    className="text-xs font-semibold text-blue-600 hover:text-blue-700 dark:text-blue-400 inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Item
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleAddManualItem}
+                    className="text-xs font-semibold text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1"
+                  >
+                    <PackagePlus className="w-3.5 h-3.5" />
+                    Add New Product
+                  </button>
+                </div>
               </div>
 
               <div className="w-20 text-center text-xs font-bold text-slate-700 dark:text-slate-300">
@@ -489,19 +660,50 @@ export const PurchaseOrders = () => {
             {/* Items List */}
             <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
               {orderItems.map((item, idx) => (
-                <div key={idx} className="flex items-center gap-2 text-xs">
+                <div key={idx} className="flex items-start gap-2 text-xs">
                   <div className="flex-1">
-                    <select
-                      value={item.productId}
-                      onChange={(e) => handleItemChange(idx, 'productId', e.target.value)}
-                      className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs truncate"
-                    >
-                      {products.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} (Stock: {p.currentStock})
-                        </option>
-                      ))}
-                    </select>
+                    {item.isManual ? (
+                      <div className="space-y-1">
+                        <input
+                          type="text"
+                          value={item.name}
+                          onChange={(e) => handleItemChange(idx, 'name', e.target.value)}
+                          placeholder="New product name"
+                          className="w-full px-2.5 py-1.5 bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 rounded-xl text-xs"
+                        />
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="text"
+                            value={item.sku}
+                            onChange={(e) => handleItemChange(idx, 'sku', e.target.value)}
+                            placeholder="SKU (optional)"
+                            className="flex-1 px-2 py-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px]"
+                          />
+                          <select
+                            value={item.gstRate}
+                            onChange={(e) => handleItemChange(idx, 'gstRate', e.target.value)}
+                            title="GST rate"
+                            className="w-16 px-1.5 py-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px]"
+                          >
+                            {GST_RATES.map((rate) => (
+                              <option key={rate} value={rate}>{rate}%</option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                    ) : (
+                      <select
+                        value={item.productId}
+                        onChange={(e) => handleItemChange(idx, 'productId', e.target.value)}
+                        className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs truncate"
+                      >
+                        {products.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} (Stock: {p.currentStock})
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
 
                   <div className="w-20">
@@ -526,7 +728,7 @@ export const PurchaseOrders = () => {
                     />
                   </div>
 
-                  <div className="w-24 text-right font-bold text-slate-900 dark:text-white">
+                  <div className="w-24 pt-1.5 text-right font-bold text-slate-900 dark:text-white">
                     {formatCurrency(Number(item.quantity) * Number(item.unitCost), settings.store.currency)}
                   </div>
 
@@ -534,7 +736,7 @@ export const PurchaseOrders = () => {
                     type="button"
                     onClick={() => handleRemoveItem(idx)}
                     disabled={orderItems.length <= 1}
-                    className="p-1 text-slate-400 hover:text-rose-600 disabled:opacity-30"
+                    className="p-1 mt-0.5 text-slate-400 hover:text-rose-600 disabled:opacity-30"
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
@@ -617,9 +819,17 @@ export const PurchaseOrders = () => {
                 {selectedPO.items.map((item, idx) => (
                   <div key={idx} className="p-2.5 flex items-center justify-between">
                     <div>
-                      <span className="font-bold text-slate-900 dark:text-white block">{item.name}</span>
+                      <span className="font-bold text-slate-900 dark:text-white block">
+                        {item.name}
+                        {isManualLine(item) && (
+                          <span className="ml-2 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-emerald-700 bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300 rounded">
+                            New
+                          </span>
+                        )}
+                      </span>
                       <span className="text-[10px] text-slate-400">
                         Ordered: {item.quantity} | Received: {item.receivedQuantity || 0}
+                        {isManualLine(item) && item.sku ? ` | SKU: ${item.sku}` : ''}
                       </span>
                     </div>
                     <div className="text-right">
@@ -662,39 +872,125 @@ export const PurchaseOrders = () => {
                 const totalOrdered = Number(item.quantity);
                 const previouslyReceived = Number(item.receivedQuantity || 0);
                 const remaining = totalOrdered - previouslyReceived;
+                const manual = isManualLine(item);
+                const resolution = receiveResolutions[item.productId] || {};
+                const receivingNow = Number(receiveInputs[item.productId] || 0);
 
                 return (
                   <div
                     key={item.productId}
-                    className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3"
+                    className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-100 dark:border-slate-800 space-y-3"
                   >
-                    <div className="min-w-0 flex-1">
-                      <h4 className="font-bold text-slate-900 dark:text-white truncate">{item.name}</h4>
-                      <p className="text-[10px] text-slate-400 mt-0.5">
-                        Ordered: {totalOrdered} | Already Received: {previouslyReceived} | Remaining: {remaining}
-                      </p>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <h4 className="font-bold text-slate-900 dark:text-white truncate">
+                          {item.name}
+                          {manual && (
+                            <span className="ml-2 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-emerald-700 bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300 rounded">
+                              New
+                            </span>
+                          )}
+                        </h4>
+                        <p className="text-[10px] text-slate-400 mt-0.5">
+                          Ordered: {totalOrdered} | Already Received: {previouslyReceived} | Remaining: {remaining}
+                        </p>
+                      </div>
+
+                      <div className="w-24 shrink-0">
+                        <label className="text-[9px] font-bold text-slate-500 uppercase block mb-0.5">
+                          Inward Qty
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          max={remaining}
+                          value={receiveInputs[item.productId] ?? 0}
+                          onChange={(e) => {
+                            const val = Math.max(0, Number(e.target.value));
+                            setReceiveInputs(prev => ({ ...prev, [item.productId]: val }));
+                          }}
+                          className="w-full px-2 py-1.5 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg text-xs font-bold text-center"
+                        />
+                      </div>
                     </div>
 
-                    <div className="w-24 shrink-0">
-                      <label className="text-[9px] font-bold text-slate-500 uppercase block mb-0.5">
-                        Inward Qty
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        max={remaining}
-                        value={receiveInputs[item.productId] ?? 0}
-                        onChange={(e) => {
-                          const val = Math.max(0, Number(e.target.value));
-                          setReceiveInputs(prev => ({ ...prev, [item.productId]: val }));
-                        }}
-                        className="w-full px-2 py-1.5 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg text-xs font-bold text-center"
-                      />
-                    </div>
+                    {manual && receivingNow > 0 && (
+                      <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-2">
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                          This is a new product. Choose how to add it to inventory:
+                        </p>
+
+                        <div className="flex items-center gap-3">
+                          <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                            <input
+                              type="radio"
+                              name={`resolution-${item.productId}`}
+                              checked={resolution.action === 'link'}
+                              onChange={() => handleResolutionChange(item.productId, 'action', 'link')}
+                            />
+                            Link to existing product
+                          </label>
+                          <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                            <input
+                              type="radio"
+                              name={`resolution-${item.productId}`}
+                              checked={resolution.action === 'create'}
+                              onChange={() => handleResolutionChange(item.productId, 'action', 'create')}
+                            />
+                            Create new catalog product
+                          </label>
+                        </div>
+
+                        {resolution.action === 'link' ? (
+                          products.length === 0 ? (
+                            <p className="text-[10px] text-amber-600 dark:text-amber-400">
+                              No existing products to link to. Choose “Create new catalog product”.
+                            </p>
+                          ) : (
+                            <select
+                              value={resolution.productId || ''}
+                              onChange={(e) => handleResolutionChange(item.productId, 'productId', e.target.value)}
+                              className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg text-[11px]"
+                            >
+                              {products.map((p) => (
+                                <option key={p.id} value={p.id}>{p.name} (Stock: {p.currentStock})</option>
+                              ))}
+                            </select>
+                          )
+                        ) : (
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={resolution.sku || ''}
+                              onChange={(e) => handleResolutionChange(item.productId, 'sku', e.target.value)}
+                              placeholder="SKU (required)"
+                              className="flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg text-[11px]"
+                            />
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={resolution.sellingPrice ?? ''}
+                              onChange={(e) => handleResolutionChange(item.productId, 'sellingPrice', e.target.value)}
+                              placeholder="Sell ₹"
+                              title="Selling price"
+                              className="w-24 px-2.5 py-1.5 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg text-[11px] text-right"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
             </div>
+
+            {receiveError && (
+              <div className="flex items-center gap-2 p-2.5 bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 rounded-xl text-xs">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{receiveError}</span>
+              </div>
+            )}
 
             <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
               <button

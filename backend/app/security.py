@@ -34,11 +34,15 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     return password_hash.verify(plain_password, hashed_password)
 
 
-def create_access_token(user_id: str) -> str:
+def create_access_token(user_id: str, token_version: int = 0) -> str:
     now = datetime.now(timezone.utc)
 
     payload = {
         "sub": user_id,
+        # Session generation. Bumping the user's tokenVersion (e.g. on
+        # account deactivation/deletion) invalidates every token that was
+        # issued before the bump.
+        "ver": int(token_version or 0),
         "iat": now,
         "exp": now + timedelta(
             minutes=ACCESS_TOKEN_EXPIRE_MINUTES

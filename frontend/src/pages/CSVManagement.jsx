@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 
 export const CSVManagement = () => {
-  const { products, transactions, sales, suppliers, addProduct, suppliers: supplierList, settings, addToast } = useApp();
+  const { products, transactions, sales, suppliers, addProduct, addSupplier, performStockIn, performStockOut, categories, addCategory, refreshCategories, addToast } = useApp();
 
   const [activeTab, setActiveTab] = useState('export'); // 'export' | 'import'
   const [importType, setImportType] = useState('products'); // 'products' | 'inventory' | 'suppliers'
@@ -123,7 +123,7 @@ export const CSVManagement = () => {
     const reader = new FileReader();
     reader.onload = (event) => {
       const csvText = event.target.result;
-      const result = parseCSV(csvText);
+      const result = parseCSV(csvText, importType);
       setImportPreview(result);
     };
     reader.readAsText(file);
@@ -141,26 +141,98 @@ export const CSVManagement = () => {
       let importedCount = 0;
 
       if (importType === 'products') {
+        const knownCategories = new Set(categories.map(c => c.name.toLowerCase()));
+
         for (const row of importPreview.rows) {
           const name = row.name || row.Name || row.productName || row['Product Name'] || '';
           if (!name) continue;
 
-          const supplierObj = supplierList[0];
+          const category = (row.category || row.Category || categories[0]?.name || '').trim();
+
+          // Persist any new custom category so it is shared across modules.
+          if (category && !knownCategories.has(category.toLowerCase())) {
+            try {
+              await addCategory(category);
+              knownCategories.add(category.toLowerCase());
+            } catch {
+              // Duplicate/validation errors are non-fatal for the import.
+            }
+          }
+
+          const matchingSupplier = suppliers.find(
+            s => s.name === (row.supplierName || row['Supplier Name'])
+          ) || suppliers[0];
+
           await addProduct({
             name: name.trim(),
             sku: (row.sku || row.SKU || `SKU-${Math.floor(Math.random() * 9999)}`).trim().toUpperCase(),
             barcode: row.barcode || row['Barcode / EAN'] || '',
-            category: row.category || row.Category || 'Groceries & Staples',
+            category,
             description: row.description || row.Description || '',
             purchasePrice: Number(row.purchasePrice || row['Purchase Price (₹)'] || 0),
             sellingPrice: Number(row.sellingPrice || row['Selling Price (₹)'] || 0),
             currentStock: Number(row.currentStock || row['Current Stock'] || 0),
             minStockLevel: Number(row.minStockLevel || row['Min Stock Level'] || 10),
-            supplierId: supplierObj?.id || '',
-            supplierName: supplierObj?.name || 'Direct Supplier',
+            supplierId: matchingSupplier?.id || '',
+            supplierName: matchingSupplier?.name || 'Direct Supplier',
             expiryDate: row.expiryDate || row['Expiry Date'] || '',
-            image: row.image || 'https://images.unsplash.com/photo-1542838132-92c53300491e?w=400&auto=format&fit=crop&q=60'
+            // Never fabricate an image: imported products without one stay imageless.
+            image: row.image || row.Image || ''
           });
+          importedCount++;
+        }
+        await refreshCategories();
+      } else if (importType === 'suppliers') {
+        for (const row of importPreview.rows) {
+          const name = row.name || row.Name || row['Company Name'] || '';
+          if (!name) continue;
+
+          const suppliedCategories = (row.suppliedCategories || row['Supplied Categories'] || '')
+            .split(/[;|]/)
+            .map(item => item.trim())
+            .filter(Boolean);
+
+          await addSupplier({
+            name: name.trim(),
+            contactPerson: row.contactPerson || row['Contact Person'] || '',
+            phone: row.phone || row.Phone || '',
+            email: row.email || row.Email || '',
+            address: row.address || row.Address || '',
+            leadTime: Number(row.leadTime || row['Lead Time (Days)'] || 0),
+            rating: Number(row.rating || row.Rating || 0) || 0,
+            status: row.status || row.Status || 'Active',
+            suppliedCategories
+          });
+          importedCount++;
+        }
+      } else if (importType === 'inventory') {
+        for (const row of importPreview.rows) {
+          const identifier = (
+            row.productId || row['Product ID'] || row.sku || row.SKU ||
+            row.productName || row['Product Name'] || row.name || ''
+          ).trim();
+
+          const quantity = Number(
+            row.quantity ?? row['Quantity Change'] ?? row.Quantity ?? 0
+          );
+
+          if (!identifier || !quantity) continue;
+
+          const product = products.find(
+            p => p.id === identifier ||
+              p.sku === identifier.toUpperCase() ||
+              p.name.toLowerCase() === identifier.toLowerCase()
+          );
+
+          if (!product) continue;
+
+          const reason = row.reason || row['Reason / Reference'] || 'CSV import stock adjustment';
+
+          if (quantity > 0) {
+            await performStockIn({ productId: product.id, quantity, reason });
+          } else {
+            await performStockOut({ productId: product.id, quantity: Math.abs(quantity), reason });
+          }
           importedCount++;
         }
       }

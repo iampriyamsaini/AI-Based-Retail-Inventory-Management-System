@@ -1,14 +1,13 @@
 
 from fastapi import APIRouter, HTTPException, Depends
-from app.dependencies import get_current_user, require_roles
+from app.dependencies import get_current_user, require_roles, get_business_id
 from datetime import datetime
 from pydantic import BaseModel, Field
 from app.database import db
 
 router = APIRouter(
     prefix="/inventory",
-    tags=["Inventory"],
-    dependencies=[Depends(get_current_user)]
+    tags=["Inventory"]
 )
 
 products_collection = db["products"]
@@ -23,8 +22,11 @@ class InventoryRequest(BaseModel):
     performedBy: str | None = None
 
 
-def update_product_stock(product_id, new_stock):
-    product = products_collection.find_one({"id": product_id})
+def update_product_stock(business_id, product_id, new_stock):
+    product = products_collection.find_one({
+        "id": product_id,
+        "businessId": business_id
+    })
 
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
@@ -38,20 +40,23 @@ def update_product_stock(product_id, new_stock):
     )
 
     products_collection.update_one(
-        {"_id": product["_id"]},
+        {"_id": product["_id"], "businessId": business_id},
         {"$set": {
             "currentStock": new_stock,
             "status": status
         }}
     )
 
-    updated_product = products_collection.find_one({"_id": product["_id"]})
+    updated_product = products_collection.find_one({
+        "_id": product["_id"],
+        "businessId": business_id
+    })
     updated_product.pop("_id", None)
 
     return updated_product
 
 
-def record_transaction(product, transaction_type, quantity,
+def record_transaction(business_id, product, transaction_type, quantity,
                        previous_stock, updated_stock, reason, performed_by):
 
     transaction = {
@@ -65,7 +70,8 @@ def record_transaction(product, transaction_type, quantity,
         "updatedStock": updated_stock,
         "date": datetime.utcnow().strftime("%Y-%m-%d %H:%M"),
         "reason": reason,
-        "performedBy": performed_by
+        "performedBy": performed_by,
+        "businessId": business_id
     }
 
     transactions_collection.insert_one(transaction)
@@ -74,13 +80,14 @@ def record_transaction(product, transaction_type, quantity,
     return transaction
 
 
-
-
-
 @router.get("/transactions")
-def get_transactions():
+def get_transactions(current_user=Depends(get_current_user)):
+    business_id = get_business_id(current_user)
+
     transactions = list(
-        transactions_collection.find().sort("_id", -1)
+        transactions_collection.find(
+            {"businessId": business_id}
+        ).sort("_id", -1)
     )
 
     for transaction in transactions:
@@ -89,14 +96,14 @@ def get_transactions():
     return transactions
 
 
+@router.post("/stock-in")
+def stock_in(data: InventoryRequest, current_user=Depends(require_roles("Admin", "Manager"))):
+    business_id = get_business_id(current_user)
 
-
-@router.post(
-    "/stock-in",
-    dependencies=[Depends(require_roles("Admin", "Manager"))]
-)
-def stock_in(data: InventoryRequest):
-    product = products_collection.find_one({"id": data.productId})
+    product = products_collection.find_one({
+        "id": data.productId,
+        "businessId": business_id
+    })
 
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
@@ -105,10 +112,10 @@ def stock_in(data: InventoryRequest):
     added = float(data.quantity)
     updated = previous + added
 
-    updated_product = update_product_stock(data.productId, updated)
+    updated_product = update_product_stock(business_id, data.productId, updated)
 
     transaction = record_transaction(
-        updated_product, "Stock In", added, previous, updated,
+        business_id, updated_product, "Stock In", added, previous, updated,
         data.reason or "Manual Stock In Replenishment",
         data.performedBy or "Store Staff"
     )
@@ -116,12 +123,14 @@ def stock_in(data: InventoryRequest):
     return {"product": updated_product, "transaction": transaction}
 
 
-@router.post(
-    "/stock-out",
-    dependencies=[Depends(require_roles("Admin", "Manager"))]
-)
-def stock_out(data: InventoryRequest):
-    product = products_collection.find_one({"id": data.productId})
+@router.post("/stock-out")
+def stock_out(data: InventoryRequest, current_user=Depends(require_roles("Admin", "Manager"))):
+    business_id = get_business_id(current_user)
+
+    product = products_collection.find_one({
+        "id": data.productId,
+        "businessId": business_id
+    })
 
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
@@ -136,10 +145,10 @@ def stock_out(data: InventoryRequest):
         )
 
     updated = previous - removed
-    updated_product = update_product_stock(data.productId, updated)
+    updated_product = update_product_stock(business_id, data.productId, updated)
 
     transaction = record_transaction(
-        updated_product, "Stock Out", removed, previous, updated,
+        business_id, updated_product, "Stock Out", removed, previous, updated,
         data.reason or "Manual Stock Out Delivery / Usage",
         data.performedBy or "Store Staff"
     )
@@ -147,12 +156,14 @@ def stock_out(data: InventoryRequest):
     return {"product": updated_product, "transaction": transaction}
 
 
-@router.post(
-    "/adjustment",
-    dependencies=[Depends(require_roles("Admin", "Manager"))]
-)
-def stock_adjustment(data: InventoryRequest):
-    product = products_collection.find_one({"id": data.productId})
+@router.post("/adjustment")
+def stock_adjustment(data: InventoryRequest, current_user=Depends(require_roles("Admin", "Manager"))):
+    business_id = get_business_id(current_user)
+
+    product = products_collection.find_one({
+        "id": data.productId,
+        "businessId": business_id
+    })
 
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
@@ -164,10 +175,10 @@ def stock_adjustment(data: InventoryRequest):
     updated = float(data.updatedQuantity)
     difference = updated - previous
 
-    updated_product = update_product_stock(data.productId, updated)
+    updated_product = update_product_stock(business_id, data.productId, updated)
 
     transaction = record_transaction(
-        updated_product, "Stock Adjustment", difference, previous, updated,
+        business_id, updated_product, "Stock Adjustment", difference, previous, updated,
         data.reason or "Inventory Physical Audit Correction",
         data.performedBy or "Inventory Admin"
     )

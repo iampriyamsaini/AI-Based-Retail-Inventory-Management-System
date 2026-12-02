@@ -1,4 +1,4 @@
-﻿from typing import Literal
+from typing import Literal
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -6,13 +6,12 @@ from pydantic import BaseModel
 from pymongo import ReturnDocument
 
 from app.database import db, client
-from app.dependencies import require_roles
+from app.dependencies import require_roles, get_business_id
 
 
 router = APIRouter(
     prefix="/users",
-    tags=["User Management"],
-    dependencies=[Depends(require_roles("Admin"))]
+    tags=["User Management"]
 )
 
 users_collection = db["users"]
@@ -20,7 +19,7 @@ admin_guard_collection = db["admin_guard"]
 
 
 # Shared transaction guard prevents concurrent operations from
-# simultaneously removing the last active Admin.
+# simultaneously removing the last active Admin of a business.
 admin_guard_collection.update_one(
     {"_id": "admin_management"},
     {"$setOnInsert": {"sequence": 0}},
@@ -45,7 +44,7 @@ def validate_user_id(user_id: str):
     return ObjectId(user_id)
 
 
-def protect_last_admin(session, target_user, update_fields):
+def protect_last_admin(session, business_id, target_user, update_fields):
     # Serialize Admin-management operations inside transactions.
     admin_guard_collection.find_one_and_update(
         {"_id": "admin_management"},
@@ -68,6 +67,7 @@ def protect_last_admin(session, target_user, update_fields):
     if is_active_admin and removes_admin_access:
         remaining_admins = users_collection.count_documents(
             {
+                "businessId": business_id,
                 "role": "Admin",
                 "isActive": True,
                 "emailVerified": True,
@@ -84,9 +84,11 @@ def protect_last_admin(session, target_user, update_fields):
 
 
 @router.get("/")
-def list_users():
+def list_users(current_user=Depends(require_roles("Admin", "Manager"))):
+    business_id = get_business_id(current_user)
+
     users = users_collection.find(
-        {},
+        {"businessId": business_id},
         {
             "fullName": 1,
             "email": 1,
@@ -115,6 +117,7 @@ def list_users():
 
 @router.patch("/{user_id}/role")
 def update_user_role(user_id: str, data: RoleUpdateRequest, current_user=Depends(require_roles("Admin"))):
+    business_id = get_business_id(current_user)
     target_id = validate_user_id(user_id)
 
     if current_user["id"] == str(target_id):
@@ -126,7 +129,7 @@ def update_user_role(user_id: str, data: RoleUpdateRequest, current_user=Depends
     with client.start_session() as session:
         def transaction_operation(active_session):
             target_user = users_collection.find_one(
-                {"_id": target_id},
+                {"_id": target_id, "businessId": business_id},
                 session=active_session
             )
 
@@ -135,12 +138,13 @@ def update_user_role(user_id: str, data: RoleUpdateRequest, current_user=Depends
 
             protect_last_admin(
                 active_session,
+                business_id,
                 target_user,
                 {"role": data.role}
             )
 
             users_collection.update_one(
-                {"_id": target_id},
+                {"_id": target_id, "businessId": business_id},
                 {"$set": {"role": data.role}},
                 session=active_session
             )
@@ -152,6 +156,7 @@ def update_user_role(user_id: str, data: RoleUpdateRequest, current_user=Depends
 
 @router.patch("/{user_id}/status")
 def update_user_status(user_id: str, data: StatusUpdateRequest, current_user=Depends(require_roles("Admin"))):
+    business_id = get_business_id(current_user)
     target_id = validate_user_id(user_id)
 
     if current_user["id"] == str(target_id) and data.isActive is False:
@@ -163,7 +168,7 @@ def update_user_status(user_id: str, data: StatusUpdateRequest, current_user=Dep
     with client.start_session() as session:
         def transaction_operation(active_session):
             target_user = users_collection.find_one(
-                {"_id": target_id},
+                {"_id": target_id, "businessId": business_id},
                 session=active_session
             )
 
@@ -172,12 +177,13 @@ def update_user_status(user_id: str, data: StatusUpdateRequest, current_user=Dep
 
             protect_last_admin(
                 active_session,
+                business_id,
                 target_user,
                 {"isActive": data.isActive}
             )
 
             users_collection.update_one(
-                {"_id": target_id},
+                {"_id": target_id, "businessId": business_id},
                 {"$set": {"isActive": data.isActive}},
                 session=active_session
             )

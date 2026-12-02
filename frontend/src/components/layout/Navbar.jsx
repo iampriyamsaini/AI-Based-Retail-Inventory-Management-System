@@ -2,6 +2,9 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
+import { searchService } from '../../services/api';
+import { UserAvatar } from '../common/UserAvatar';
+import { GlobalSearchDetailModal } from '../common/GlobalSearchDetailModal';
 import {
   Menu,
   Search,
@@ -15,7 +18,14 @@ import {
   Shield,
   LogOut,
   Sparkles,
-  X
+  Package,
+  Boxes,
+  Truck,
+  FileText,
+  Receipt,
+  Users,
+  X,
+  ShoppingCart
 } from 'lucide-react';
 
 export const Navbar = ({ setIsMobileOpen }) => {
@@ -27,7 +37,8 @@ export const Navbar = ({ setIsMobileOpen }) => {
     alerts,
     resolveAlert,
     settings,
-    addToast
+    addToast,
+    cart
   } = useApp();
 
   const location = useLocation();
@@ -38,9 +49,15 @@ export const Navbar = ({ setIsMobileOpen }) => {
 
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [searchResults, setSearchResults] = useState([]);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState('');
+  const [selectedSearchResult, setSelectedSearchResult] = useState(null);
 
   const notifRef = useRef(null);
   const profileRef = useRef(null);
+  const searchRef = useRef(null);
 
   // Close dropdowns on outside click
   useEffect(() => {
@@ -51,12 +68,66 @@ export const Navbar = ({ setIsMobileOpen }) => {
       if (profileRef.current && !profileRef.current.contains(e.target)) {
         setProfileOpen(false);
       }
+      if (searchRef.current && !searchRef.current.contains(e.target)) {
+        setSearchOpen(false);
+      }
     };
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  // Debounced, business-scoped backend search for the header bar.
+  useEffect(() => {
+    const query = globalSearchQuery.trim();
+
+    if (query.length < 2) {
+      setSearchResults([]);
+      setSearching(false);
+      setSearchError('');
+      setSearchOpen(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSearching(true);
+    setSearchError('');
+    setSearchOpen(true);
+
+    const timer = setTimeout(async () => {
+      try {
+        const response = await searchService.search(query);
+
+        if (!cancelled) {
+          setSearchResults(response.data?.results || []);
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setSearchResults([]);
+          setSearchError(error?.message || 'Search failed. Please try again.');
+        }
+      } finally {
+        if (!cancelled) {
+          setSearching(false);
+        }
+      }
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [globalSearchQuery]);
+
+  const handleResultSelect = (result) => {
+    // Open the detail modal first rather than immediately redirecting away.
+    setSearchOpen(false);
+    setSelectedSearchResult(result);
+  };
+
   const activeAlerts = alerts.filter(a => a.status === 'active');
+
+  // Total units in the shared POS cart, surfaced as a badge on the nav icon.
+  const cartCount = cart.reduce((sum, item) => sum + Number(item.quantity || 0), 0);
 
   // Derive dynamic page title
   const getPageTitle = (pathname) => {
@@ -80,13 +151,15 @@ export const Navbar = ({ setIsMobileOpen }) => {
       case '/purchase-orders':
         return 'Purchase Order Workflow & Goods Receipt';
       case '/expiry':
-        return 'Shelf Life & Expiry Management';
+        return 'Shelf Life, Expiry & Wastage Management';
       case '/analytics':
         return 'Business Analytics & Demand Anomalies';
       case '/csv':
         return 'Data Migration (CSV Import & Export)';
       case '/assistant':
         return 'Stockify AI Retail Assistant';
+      case '/cart':
+        return 'Sales Cart & Order Summary';
       case '/settings':
         return 'System Preferences & Store Configuration';
       default:
@@ -116,7 +189,7 @@ export const Navbar = ({ setIsMobileOpen }) => {
             {getPageTitle(location.pathname)}
           </h1>
           <p className="text-[11px] text-slate-400 dark:text-slate-500 hidden sm:block">
-            {settings.store.name} • {settings.store.gstNumber}
+            {[settings.store.name, settings.store.gstNumber].filter(Boolean).join(' • ')}
           </p>
         </div>
       </div>
@@ -124,22 +197,86 @@ export const Navbar = ({ setIsMobileOpen }) => {
       {/* Right: Search, Notifications, Theme, Profile */}
       <div className="flex items-center gap-2 sm:gap-3">
         {/* Search Bar */}
-        <div className="relative hidden md:block w-56 lg:w-72">
+        <div ref={searchRef} className="relative hidden md:block w-56 lg:w-72">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
           <input
             type="text"
             value={globalSearchQuery}
             onChange={(e) => setGlobalSearchQuery(e.target.value)}
+            onFocus={() => {
+              if (globalSearchQuery.trim().length >= 2) {
+                setSearchOpen(true);
+              }
+            }}
             placeholder="Search items, SKU, suppliers..."
             className="w-full pl-9 pr-8 py-1.5 text-xs bg-slate-100 dark:bg-slate-800/80 border border-transparent focus:border-blue-500 dark:focus:border-blue-500 rounded-xl text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none transition-all"
           />
           {globalSearchQuery && (
             <button
-              onClick={() => setGlobalSearchQuery('')}
+              onClick={() => {
+                setGlobalSearchQuery('');
+                setSearchResults([]);
+                setSearchOpen(false);
+              }}
               className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
             >
               <X className="w-3.5 h-3.5" />
             </button>
+          )}
+
+          {searchOpen && (
+            <div className="absolute left-0 right-0 mt-2 bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-800 overflow-hidden z-50">
+              <div className="max-h-80 overflow-y-auto">
+                {searching ? (
+                  <div className="px-4 py-6 text-center text-xs text-slate-400">
+                    Searching your business records...
+                  </div>
+                ) : searchError ? (
+                  <div className="px-4 py-6 text-center text-xs text-rose-500">
+                    {searchError}
+                  </div>
+                ) : searchResults.length === 0 ? (
+                  <div className="px-4 py-6 text-center text-xs text-slate-400">
+                    No matching records found.
+                  </div>
+                ) : (
+                  searchResults.map((result, idx) => (
+                    <button
+                      key={`${result.type}-${result.id}-${idx}`}
+                      onClick={() => handleResultSelect(result)}
+                      className="w-full flex items-start gap-3 px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors border-b border-slate-100 dark:border-slate-800 last:border-b-0"
+                    >
+                      <span className="mt-0.5 w-7 h-7 rounded-lg flex items-center justify-center bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-300 shrink-0">
+                        {result.type === 'product' ? (
+                          <Package className="w-3.5 h-3.5" />
+                        ) : result.type === 'inventory' ? (
+                          <Boxes className="w-3.5 h-3.5" />
+                        ) : result.type === 'supplier' ? (
+                          <Truck className="w-3.5 h-3.5" />
+                        ) : result.type === 'sale' ? (
+                          <Receipt className="w-3.5 h-3.5" />
+                        ) : result.type === 'user' ? (
+                          <Users className="w-3.5 h-3.5" />
+                        ) : (
+                          <FileText className="w-3.5 h-3.5" />
+                        )}
+                      </span>
+                      <span className="flex-1 min-w-0">
+                        <span className="block text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                          {result.title}
+                        </span>
+                        <span className="block text-[10px] text-slate-400 truncate">
+                          {result.subtitle}
+                        </span>
+                      </span>
+                      <span className="mt-0.5 text-[9px] font-bold uppercase tracking-wide text-slate-400 shrink-0">
+                        {result.section}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
           )}
         </div>
 
@@ -150,6 +287,21 @@ export const Navbar = ({ setIsMobileOpen }) => {
         >
           <Sparkles className="w-3.5 h-3.5 text-amber-500" />
           <span>Ask AI</span>
+        </button>
+
+        {/* Cart Button */}
+        <button
+          onClick={() => navigate('/cart')}
+          className="relative flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
+          title="Cart"
+        >
+          <ShoppingCart className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline"></span>
+          {cartCount > 0 && (
+            <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 flex items-center justify-center rounded-full bg-blue-600 text-white text-[10px] font-bold">
+              {cartCount > 99 ? '99+' : cartCount}
+            </span>
+          )}
         </button>
 
         {/* Notifications Popover */}
@@ -248,9 +400,10 @@ export const Navbar = ({ setIsMobileOpen }) => {
             onClick={() => setProfileOpen(!profileOpen)}
             className="flex items-center gap-2 p-1.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
           >
-            <div className="w-7 h-7 rounded-lg flex items-center justify-center bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 font-bold text-xs">
-              {user?.fullName?.charAt(0)?.toUpperCase() || 'U'}
-            </div>
+            <UserAvatar
+              user={user}
+              className="w-7 h-7 rounded-lg flex items-center justify-center bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 font-bold text-xs"
+            />
 
             <div className="hidden sm:flex flex-col text-left">
               <span className="text-xs font-bold text-slate-800 dark:text-slate-200 leading-tight">
@@ -304,6 +457,11 @@ export const Navbar = ({ setIsMobileOpen }) => {
           )}
         </div>
       </div>
+
+      <GlobalSearchDetailModal
+        result={selectedSearchResult}
+        onClose={() => setSelectedSearchResult(null)}
+      />
     </header>
   );
 };

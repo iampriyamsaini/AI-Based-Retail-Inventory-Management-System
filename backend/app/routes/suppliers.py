@@ -1,6 +1,6 @@
 
 from fastapi import APIRouter, HTTPException, Depends
-from app.dependencies import get_current_user, require_roles
+from app.dependencies import get_current_user, require_roles, get_business_id
 from pymongo import ReturnDocument
 from bson import ObjectId
 from typing import List
@@ -8,8 +8,7 @@ from app.database import db
 
 router = APIRouter(
     prefix="/suppliers",
-    tags=["Suppliers"],
-    dependencies=[Depends(get_current_user)]
+    tags=["Suppliers"]
 )
 
 suppliers_collection = db["suppliers"]
@@ -25,12 +24,16 @@ def serialize_supplier(supplier):
     return supplier
 
 
-def find_supplier(supplier_id):
-    supplier = suppliers_collection.find_one({"id": supplier_id})
+def find_supplier(supplier_id, business_id):
+    supplier = suppliers_collection.find_one({
+        "id": supplier_id,
+        "businessId": business_id
+    })
 
     if not supplier and ObjectId.is_valid(supplier_id):
         supplier = suppliers_collection.find_one({
-            "_id": ObjectId(supplier_id)
+            "_id": ObjectId(supplier_id),
+            "businessId": business_id
         })
 
     return supplier
@@ -82,8 +85,10 @@ def validate_supplier(data, is_update=False):
 
 
 @router.get("/")
-def get_suppliers():
-    suppliers = list(suppliers_collection.find())
+def get_suppliers(current_user=Depends(get_current_user)):
+    business_id = get_business_id(current_user)
+
+    suppliers = list(suppliers_collection.find({"businessId": business_id}))
 
     return [
         serialize_supplier(supplier)
@@ -91,24 +96,27 @@ def get_suppliers():
     ]
 
 
-@router.post(
-    "/",
-    dependencies=[Depends(require_roles("Admin", "Manager"))]
-)
-def create_supplier(supplier: dict):
+@router.post("/")
+def create_supplier(supplier: dict, current_user=Depends(require_roles("Admin", "Manager"))):
+    business_id = get_business_id(current_user)
+
     validate_supplier(supplier)
 
+    supplier.pop("businessId", None)
     supplier["name"] = supplier["name"].strip()
 
     email = supplier.get("email")
-    if email and suppliers_collection.find_one({"email": email}):
+    if email and suppliers_collection.find_one({"email": email, "businessId": business_id}):
         raise HTTPException(
             status_code=409,
             detail="Supplier with this email already exists"
         )
 
     existing_ids = suppliers_collection.find(
-        {"id": {"$regex": r"^SUP-\d+$"}},
+        {
+            "businessId": business_id,
+            "id": {"$regex": r"^SUP-\d+$"}
+        },
         {"id": 1, "_id": 0}
     )
 
@@ -129,23 +137,25 @@ def create_supplier(supplier: dict):
     supplier.setdefault("rating", 0)
     supplier.setdefault("status", "Active")
     supplier.setdefault("suppliedCategories", [])
+    supplier["businessId"] = business_id
 
     result = suppliers_collection.insert_one(supplier)
 
     saved_supplier = suppliers_collection.find_one({
-        "_id": result.inserted_id
+        "_id": result.inserted_id,
+        "businessId": business_id
     })
 
     return serialize_supplier(saved_supplier)
 
 
-@router.put(
-    "/{supplier_id}",
-    dependencies=[Depends(require_roles("Admin", "Manager"))]
-)
-def update_supplier(supplier_id: str, updates: dict):
+@router.put("/{supplier_id}")
+def update_supplier(supplier_id: str, updates: dict, current_user=Depends(require_roles("Admin", "Manager"))):
+    business_id = get_business_id(current_user)
+
     updates.pop("_id", None)
     updates.pop("id", None)
+    updates.pop("businessId", None)
 
     if not updates:
         raise HTTPException(
@@ -162,6 +172,7 @@ def update_supplier(supplier_id: str, updates: dict):
     if email:
         duplicate = suppliers_collection.find_one({
             "email": email,
+            "businessId": business_id,
             "id": {"$ne": supplier_id}
         })
 
@@ -171,7 +182,7 @@ def update_supplier(supplier_id: str, updates: dict):
                 detail="Another supplier with this email already exists"
             )
 
-    existing_supplier = find_supplier(supplier_id)
+    existing_supplier = find_supplier(supplier_id, business_id)
 
     if not existing_supplier:
         raise HTTPException(
@@ -180,7 +191,7 @@ def update_supplier(supplier_id: str, updates: dict):
         )
 
     updated_supplier = suppliers_collection.find_one_and_update(
-        {"_id": existing_supplier["_id"]},
+        {"_id": existing_supplier["_id"], "businessId": business_id},
         {"$set": updates},
         return_document=ReturnDocument.AFTER
     )
@@ -188,12 +199,11 @@ def update_supplier(supplier_id: str, updates: dict):
     return serialize_supplier(updated_supplier)
 
 
-@router.delete(
-    "/{supplier_id}",
-    dependencies=[Depends(require_roles("Admin", "Manager"))]
-)
-def delete_supplier(supplier_id: str):
-    supplier = find_supplier(supplier_id)
+@router.delete("/{supplier_id}")
+def delete_supplier(supplier_id: str, current_user=Depends(require_roles("Admin", "Manager"))):
+    business_id = get_business_id(current_user)
+
+    supplier = find_supplier(supplier_id, business_id)
 
     if not supplier:
         raise HTTPException(
@@ -202,7 +212,8 @@ def delete_supplier(supplier_id: str):
         )
 
     linked_products = products_collection.count_documents({
-        "supplierId": supplier.get("id")
+        "supplierId": supplier.get("id"),
+        "businessId": business_id
     })
 
     if linked_products > 0:
@@ -212,7 +223,8 @@ def delete_supplier(supplier_id: str):
         )
 
     suppliers_collection.delete_one({
-        "_id": supplier["_id"]
+        "_id": supplier["_id"],
+        "businessId": business_id
     })
 
     return {
@@ -221,15 +233,9 @@ def delete_supplier(supplier_id: str):
     }
 
 
-
-
-
-
-@router.post(
-    "/migrate",
-    dependencies=[Depends(require_roles("Admin"))]
-)
-def migrate_suppliers(suppliers: List[dict]):
+@router.post("/migrate")
+def migrate_suppliers(suppliers: List[dict], current_user=Depends(require_roles("Admin"))):
+    business_id = get_business_id(current_user)
     migrated = 0
 
     for supplier in suppliers:
@@ -239,12 +245,15 @@ def migrate_suppliers(suppliers: List[dict]):
             continue
 
         supplier.pop("_id", None)
+        supplier.pop("businessId", None)
         supplier["id"] = str(supplier_id)
 
         validate_supplier(supplier)
 
+        supplier["businessId"] = business_id
+
         suppliers_collection.update_one(
-            {"id": supplier["id"]},
+            {"id": supplier["id"], "businessId": business_id},
             {"$set": supplier},
             upsert=True
         )

@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { NavLink } from 'react-router-dom';
+import { NavLink, Link } from 'react-router-dom';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
+import { UserAvatar } from '../common/UserAvatar';
 import {
   LayoutDashboard,
   Boxes,
@@ -9,6 +10,7 @@ import {
   Truck,
   ShoppingCart,
   Receipt,
+  RotateCcw,
   BrainCircuit,
   BellRing,
   ClipboardList,
@@ -19,8 +21,8 @@ import {
   Settings,
   ChevronLeft,
   ChevronRight,
-  ShieldCheck,
-  Sparkles
+  Sparkles,
+  Users
 } from 'lucide-react';
 
 export const Sidebar = ({ isMobileOpen, setIsMobileOpen, isCollapsed, setIsCollapsed }) => {
@@ -44,6 +46,7 @@ export const Sidebar = ({ isMobileOpen, setIsMobileOpen, isCollapsed, setIsColla
         { path: '/products', label: 'Products', icon: PackageCheck },
         { path: '/suppliers', label: 'Suppliers', icon: Truck },
         { path: '/pos', label: 'POS Register', icon: ShoppingCart },
+        { path: '/returns', label: 'Sales Returns', icon: RotateCcw },
         { path: '/sales', label: 'Sales Invoices', icon: Receipt },
       ]
     },
@@ -53,7 +56,7 @@ export const Sidebar = ({ isMobileOpen, setIsMobileOpen, isCollapsed, setIsColla
         { path: '/forecasting', label: 'AI Forecasting', icon: BrainCircuit, isAi: true },
         { path: '/alerts', label: 'Smart Alerts', icon: BellRing, badge: activeAlertsCount, badgeColor: 'bg-rose-500' },
         { path: '/purchase-orders', label: 'Purchase Orders', icon: ClipboardList, badge: pendingPOsCount, badgeColor: 'bg-blue-500' },
-        { path: '/expiry', label: 'Expiry Tracking', icon: CalendarClock },
+        { path: '/expiry', label: 'Expiry & Wastage', icon: CalendarClock },
         { path: '/analytics', label: 'Sales Analytics', icon: BarChart3 },
       ]
     },
@@ -62,6 +65,7 @@ export const Sidebar = ({ isMobileOpen, setIsMobileOpen, isCollapsed, setIsColla
       items: [
         { path: '/csv', label: 'CSV Import/Export', icon: FileSpreadsheet },
         { path: '/assistant', label: 'AI Assistant', icon: BotMessageSquare, isAi: true },
+        { path: '/users', label: 'User Management', icon: Users },
         { path: '/settings', label: 'Settings', icon: Settings },
       ]
     }
@@ -70,10 +74,13 @@ export const Sidebar = ({ isMobileOpen, setIsMobileOpen, isCollapsed, setIsColla
 
 
 
+  // Role-based navigation visibility. Settings itself is available to every
+  // role (Staff/Manager now reach it); the sections inside Settings are gated
+  // by role in the Settings page and enforced again by the backend APIs.
   const hiddenPathsByRole = {
     Admin: [],
-    Manager: ['/settings'],
-    Staff: ['/csv', '/settings']
+    Manager: [],
+    Staff: ['/csv', '/users']
   };
 
   const hiddenPaths = hiddenPathsByRole[currentRole] || [];
@@ -104,7 +111,12 @@ export const Sidebar = ({ isMobileOpen, setIsMobileOpen, isCollapsed, setIsColla
       >
         {/* Brand Header */}
         <div className="flex items-center justify-between h-16 px-4 border-b border-slate-100 dark:border-slate-800 shrink-0">
-          <div className="flex items-center gap-3 overflow-hidden">
+          <Link
+            to="/"
+            onClick={() => setIsMobileOpen(false)}
+            title="Go to Dashboard"
+            className="flex items-center gap-3 overflow-hidden rounded-xl ring-2 ring-blue-500/40 focus:outline-none focus-visible:ring-blue-500/60"
+          >
             <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-600 text-white shadow-md shadow-blue-500/20 shrink-0">
               <Boxes className="w-5 h-5" />
             </div>
@@ -123,7 +135,7 @@ export const Sidebar = ({ isMobileOpen, setIsMobileOpen, isCollapsed, setIsColla
                 </span>
               </div>
             )}
-          </div>
+          </Link>
 
           <button
             onClick={() => setCollapsed(!collapsed)}
@@ -182,28 +194,48 @@ export const Sidebar = ({ isMobileOpen, setIsMobileOpen, isCollapsed, setIsColla
           ))}
         </div>
 
+
+
+
+
+
+
+
         {/* User Role Footer */}
-        <div className="p-3 border-t border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/60 shrink-0">
+        {/* <div className="p-3 border-t border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/60 shrink-0">
           <div className={`flex items-center gap-3 ${collapsed ? 'justify-center' : ''}`}>
-            <div className="w-8 h-8 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 flex items-center justify-center font-bold text-xs shrink-0">
-              <ShieldCheck className="w-4 h-4" />
-            </div>
+            <UserAvatar
+              user={user}
+              className="w-8 h-8 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 flex items-center justify-center font-bold text-xs shrink-0"
+            />
             {!collapsed && (
               <div className="flex flex-col min-w-0">
                 <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
-                  Role: {currentRole}
+                  {user?.fullName || 'User'}
                 </span>
-                <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                <span className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
+                  {currentRole}
                   {currentRole === 'Admin'
-                    ? 'Full Store Privileges'
+                    ? ' · Full Store Privileges'
                     : currentRole === 'Manager'
-                      ? 'Operational Access'
-                      : 'Staff Access'}
+                      ? ' · Operational Access'
+                      : currentRole === 'Staff'
+                        ? ' · Staff Access'
+                        : ''}
                 </span>
               </div>
             )}
           </div>
-        </div>
+        </div> */}
+
+
+
+
+
+
+
+
+
       </aside>
     </>
   );

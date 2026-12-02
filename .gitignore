@@ -48,3 +48,6 @@ mongod.cfg.backup
 *.backup
 *.bak
 backend/products_backup.json
+
+# Runtime uploaded files
+backend/uploads/

@@ -1,4 +1,5 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
 import { Modal } from '../components/common/Modal';
 import { ConfirmModal } from '../components/common/ConfirmModal';
@@ -19,10 +20,11 @@ import {
   Building,
   Package
 } from 'lucide-react';
-import { INITIAL_CATEGORIES } from '../data/mockData';
 
 export const Suppliers = () => {
-  const { suppliers, products, addSupplier, updateSupplier, deleteSupplier, globalSearchQuery } = useApp();
+  const { suppliers, products, addSupplier, updateSupplier, deleteSupplier, globalSearchQuery, categories } = useApp();
+  const location = useLocation();
+  const navigate = useNavigate();
 
   const [search, setSearch] = useState('');
   const [selectedSupplier, setSelectedSupplier] = useState(null);
@@ -53,6 +55,17 @@ export const Suppliers = () => {
         s.phone.includes(effectiveSearch)
     );
   }, [suppliers, effectiveSearch]);
+
+  useEffect(() => {
+    const editId = location.state?.editSupplierId;
+    if (!editId || suppliers.length === 0) return;
+
+    const target = suppliers.find((s) => s.id === editId);
+    if (target) {
+      handleOpenEdit(target);
+      navigate(location.pathname, { replace: true, state: {} });
+    }
+  }, [location.state, suppliers]);
 
   const handleOpenAdd = () => {
     setSelectedSupplier(null);
@@ -373,27 +386,30 @@ export const Suppliers = () => {
               </label>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl">
-                {INITIAL_CATEGORIES.map((category) => (
+                {categories.map((category) => {
+                  const categoryName = category.name;
+                  return (
                   <label
-                    key={category}
+                    key={category.id}
                     className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer"
                   >
                     <input
                       type="checkbox"
-                      checked={formData.suppliedCategories.includes(category)}
+                      checked={formData.suppliedCategories.includes(categoryName)}
                       onChange={(e) => {
                         setFormData((prev) => ({
                           ...prev,
                           suppliedCategories: e.target.checked
-                            ? [...prev.suppliedCategories, category]
-                            : prev.suppliedCategories.filter((item) => item !== category)
+                            ? [...prev.suppliedCategories, categoryName]
+                            : prev.suppliedCategories.filter((item) => item !== categoryName)
                         }));
                       }}
                       className="accent-blue-600"
                     />
-                    {category}
+                    {categoryName}
                   </label>
-                ))}
+                  );
+                })}
               </div>
               <p className="text-[10px] text-slate-400 mt-1">
                 Select one or more categories supplied by this vendor.

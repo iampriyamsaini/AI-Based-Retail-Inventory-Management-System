@@ -2,17 +2,17 @@
 from datetime import date, datetime
 from math import ceil, isfinite
 from fastapi import APIRouter, HTTPException, Depends
-from app.dependencies import get_current_user, require_roles
+from app.dependencies import get_current_user, require_roles, get_business_id
 from pymongo import ReturnDocument
 from pymongo.errors import PyMongoError
 
 from app.database import db
+from app.timeutils import local_date, resolve_timezone
 
 
 router = APIRouter(
     prefix="/alerts",
-    tags=["Alerts"],
-    dependencies=[Depends(get_current_user)]
+    tags=["Alerts"]
 )
 
 products_collection = db["products"]
@@ -20,7 +20,10 @@ suppliers_collection = db["suppliers"]
 purchase_orders_collection = db["purchase_orders"]
 alert_states_collection = db["alert_states"]
 
-alert_states_collection.create_index("alertKey", unique=True)
+alert_states_collection.create_index(
+    [("businessId", 1), ("alertKey", 1)],
+    unique=True
+)
 
 
 def get_numeric(value, default=0):
@@ -31,10 +34,11 @@ def get_numeric(value, default=0):
         return default
 
 
-def get_pending_quantities():
+def get_pending_quantities(business_id):
     pending = {}
 
     orders = purchase_orders_collection.find({
+        "businessId": business_id,
         "status": {
             "$in": ["Pending", "Approved", "Partially Received"]
         }
@@ -59,19 +63,22 @@ def get_pending_quantities():
     return pending
 
 
-def build_alerts():
-    today = date.today()
-    pending_quantities = get_pending_quantities()
+def build_alerts(business_id, tz):
+    # Expiry windows are computed on the business's *local* calendar day, not
+    # the server's (or UTC's): an "expiring today" alert must flip at the
+    # business's own midnight.
+    today = local_date(datetime.utcnow(), tz)
+    pending_quantities = get_pending_quantities(business_id)
 
     suppliers = {
         supplier.get("id"): supplier
-        for supplier in suppliers_collection.find()
+        for supplier in suppliers_collection.find({"businessId": business_id})
         if supplier.get("id")
     }
 
     generated = []
 
-    for product in products_collection.find():
+    for product in products_collection.find({"businessId": business_id}):
         product_id = product.get("id")
         product_name = product.get("name", "Unknown Product")
 
@@ -138,7 +145,7 @@ def build_alerts():
 
                 generated.append({
                     **common,
-                    "alertKey": f"{product_id}:{severity}",
+                    "alertKey": f"{business_id}:{product_id}:{severity}",
                     "severity": severity,
                     "recommendedOrderQty": recommended_qty,
                 })
@@ -159,7 +166,7 @@ def build_alerts():
             if expiry_severity:
                 generated.append({
                     **common,
-                    "alertKey": f"{product_id}:{expiry_severity}",
+                    "alertKey": f"{business_id}:{product_id}:{expiry_severity}",
                     "severity": expiry_severity,
                     "recommendedOrderQty": 0,
                     "expiryDate": expiry_date.isoformat(),
@@ -169,9 +176,11 @@ def build_alerts():
     return generated
 
 
-def reconcile_alerts():
-    now = datetime.now()
-    generated = build_alerts()
+def reconcile_alerts(business_id, tz):
+    # Alert timestamps are stored in UTC like every other business timestamp;
+    # the server's local wall clock must never be written as if it were UTC.
+    now = datetime.utcnow()
+    generated = build_alerts(business_id, tz)
 
     current_keys = {
         alert["alertKey"] for alert in generated
@@ -179,6 +188,7 @@ def reconcile_alerts():
 
     # Close conditions that no longer exist.
     existing_active = alert_states_collection.find({
+        "businessId": business_id,
         "conditionActive": True
     })
 
@@ -187,6 +197,7 @@ def reconcile_alerts():
             alert_states_collection.update_one(
                 {
                     "_id": existing["_id"],
+                    "businessId": business_id,
                     "conditionActive": True
                 },
                 {
@@ -204,12 +215,14 @@ def reconcile_alerts():
         key = alert["alertKey"]
 
         existing = alert_states_collection.find_one({
+            "businessId": business_id,
             "alertKey": key
         })
 
         if not existing:
             document = {
                 **alert,
+                "businessId": business_id,
                 "id": f"ALT-{alert['productId']}-{alert['severity'].upper().replace(' ', '-')}",
                 "status": "active",
                 "conditionActive": True,
@@ -220,7 +233,7 @@ def reconcile_alerts():
 
             try:
                 alert_states_collection.update_one(
-                    {"alertKey": key},
+                    {"businessId": business_id, "alertKey": key},
                     {"$setOnInsert": document},
                     upsert=True
                 )
@@ -232,7 +245,7 @@ def reconcile_alerts():
         # A cleared condition has returned: reopen it.
         if not existing.get("conditionActive", False):
             alert_states_collection.update_one(
-                {"_id": existing["_id"]},
+                {"_id": existing["_id"], "businessId": business_id},
                 {
                     "$set": {
                         **alert,
@@ -248,12 +261,14 @@ def reconcile_alerts():
             # Refresh current inventory and supplier details.
             # Preserve a user's existing resolution.
             alert_states_collection.update_one(
-                {"_id": existing["_id"]},
+                {"_id": existing["_id"], "businessId": business_id},
                 {"$set": alert}
             )
 
     records = list(
-        alert_states_collection.find().sort("createdAt", -1)
+        alert_states_collection.find(
+            {"businessId": business_id}
+        ).sort("createdAt", -1)
     )
 
     result = []
@@ -268,35 +283,39 @@ def reconcile_alerts():
 
 
 @router.get("/")
-def get_alerts():
+def get_alerts(current_user=Depends(get_current_user)):
+    business_id = get_business_id(current_user)
+    tz = resolve_timezone(current_user)
+
     try:
-        return reconcile_alerts()
-    except PyMongoError as error:
+        return reconcile_alerts(business_id, tz)
+    except PyMongoError:
         raise HTTPException(
             status_code=500,
-            detail=f"Unable to retrieve alerts: {str(error)}"
+            detail="Unable to retrieve alerts. Please try again."
         )
 
 
-@router.put(
-    "/{alert_id}/resolve",
-    dependencies=[Depends(require_roles("Admin", "Manager"))]
-)
-def resolve_alert(alert_id: str):
+@router.put("/{alert_id}/resolve")
+def resolve_alert(alert_id: str, current_user=Depends(require_roles("Admin", "Manager"))):
+    business_id = get_business_id(current_user)
+    tz = resolve_timezone(current_user)
+
     try:
         # Reconcile first so newly cleared conditions are handled.
-        reconcile_alerts()
+        reconcile_alerts(business_id, tz)
 
         alert = alert_states_collection.find_one_and_update(
             {
                 "id": alert_id,
+                "businessId": business_id,
                 "status": "active",
                 "conditionActive": True
             },
             {
                 "$set": {
                     "status": "resolved",
-                    "resolvedAt": datetime.now(),
+                    "resolvedAt": datetime.utcnow(),
                     "resolutionReason": "acknowledged"
                 }
             },
@@ -318,8 +337,8 @@ def resolve_alert(alert_id: str):
     except HTTPException:
         raise
 
-    except PyMongoError as error:
+    except PyMongoError:
         raise HTTPException(
             status_code=500,
-            detail=f"Unable to resolve alert: {str(error)}"
+            detail="Unable to resolve alert. Please try again."
         )

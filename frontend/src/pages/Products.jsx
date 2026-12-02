@@ -1,10 +1,14 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
 import { formatCurrency, formatDate, getExpiryStatus } from '../utils/formatters';
 import { Modal } from '../components/common/Modal';
 import { ConfirmModal } from '../components/common/ConfirmModal';
 import { Badge } from '../components/common/Badge';
 import { EmptyState } from '../components/common/EmptyState';
+import { ImageCropModal } from '../components/common/ImageCropModal';
+import { uploadService } from '../services/api';
+import { resolveAssetUrl, IMAGE_ACCEPT, IMAGE_MAX_BYTES } from '../utils/media';
 import {
   Plus,
   Search,
@@ -14,23 +18,55 @@ import {
   Trash2,
   Eye,
   Package,
-  Layers,
-  Barcode,
-  Calendar,
   Building2,
   LayoutGrid,
-  List
+  List,
+  ImagePlus,
+  Loader2,
+  ShoppingCart
 } from 'lucide-react';
-import { INITIAL_CATEGORIES } from '../data/mockData';
+
+// Products view preference shared across refreshes, logins and new sessions.
+const PRODUCTS_VIEW_STORAGE_KEY = 'stockify.products.viewMode';
+const DEFAULT_PRODUCTS_VIEW = 'grid';
+
+const getStoredProductsView = () => {
+  try {
+    const stored = localStorage.getItem(PRODUCTS_VIEW_STORAGE_KEY);
+    return stored === 'table' || stored === 'grid' ? stored : DEFAULT_PRODUCTS_VIEW;
+  } catch {
+    return DEFAULT_PRODUCTS_VIEW;
+  }
+};
+
+// Resolve a product's creation time for the "Date Added" sort options.
+// Uses only the real creation timestamp (`createdAt`) - never `updatedAt` or
+// any modification date. Products without a valid creation timestamp are
+// handled consistently by sorting them as the earliest (epoch 0).
+const getProductCreatedTime = (product) => {
+  const time = new Date(product?.createdAt ?? 0).getTime();
+  return Number.isNaN(time) ? 0 : time;
+};
 
 export const Products = () => {
-  const { products, suppliers, addProduct, updateProduct, deleteProduct, settings, globalSearchQuery } = useApp();
+  const { products, suppliers, addProduct, updateProduct, deleteProduct, addToCart, settings, globalSearchQuery, categories, addCategory } = useApp();
+  const location = useLocation();
+  const navigate = useNavigate();
 
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [selectedStatus, setSelectedStatus] = useState('All');
   const [sortBy, setSortBy] = useState('name-asc');
-  const [viewMode, setViewMode] = useState('table'); // 'table' | 'grid'
+  const [viewMode, setViewMode] = useState(getStoredProductsView); // 'table' | 'grid'
+
+  // Persist the chosen view so it survives refresh, logout/login and new sessions.
+  useEffect(() => {
+    try {
+      localStorage.setItem(PRODUCTS_VIEW_STORAGE_KEY, viewMode);
+    } catch {
+      // Ignore storage failures (e.g. private browsing / quota).
+    }
+  }, [viewMode]);
 
   // Modal States
   const [isAddEditOpen, setIsAddEditOpen] = useState(false);
@@ -43,10 +79,11 @@ export const Products = () => {
     name: '',
     sku: '',
     barcode: '',
-    category: INITIAL_CATEGORIES[0],
+    category: '',
     description: '',
     purchasePrice: '',
     sellingPrice: '',
+    gstRate: String(settings.store.taxRate ?? 5),
     currentStock: '',
     minStockLevel: '10',
     supplierId: suppliers[0]?.id || '',
@@ -55,6 +92,13 @@ export const Products = () => {
   };
   const [formData, setFormData] = useState(initialForm);
   const [formErrors, setFormErrors] = useState({});
+  const [isAddingCategory, setIsAddingCategory] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [cropFile, setCropFile] = useState(null);
+  const [cropImageSrc, setCropImageSrc] = useState(null);
+  const imageInputRef = useRef(null);
+  const imageUrlDirtyRef = useRef(false);
 
   // Combine local search with global topbar search
   const effectiveSearch = (search || globalSearchQuery).toLowerCase();
@@ -68,7 +112,9 @@ export const Products = () => {
           p.sku.toLowerCase().includes(effectiveSearch) ||
           (p.barcode && p.barcode.includes(effectiveSearch));
 
-        const matchesCategory = selectedCategory === 'All' || p.category === selectedCategory;
+        const matchesCategory =
+          selectedCategory === 'All' ||
+          String(p.category || '').trim().toLowerCase() === String(selectedCategory).trim().toLowerCase();
         const matchesStatus = selectedStatus === 'All' || p.status === selectedStatus;
 
         return matchesSearch && matchesCategory && matchesStatus;
@@ -89,6 +135,10 @@ export const Products = () => {
             return Number(b.currentStock) - Number(a.currentStock);
           case 'expiry-asc':
             return new Date(a.expiryDate || '2099-01-01') - new Date(b.expiryDate || '2099-01-01');
+          case 'date-asc':
+            return getProductCreatedTime(a) - getProductCreatedTime(b);
+          case 'date-desc':
+            return getProductCreatedTime(b) - getProductCreatedTime(a);
           default:
             return 0;
         }
@@ -96,6 +146,18 @@ export const Products = () => {
   }, [products, effectiveSearch, selectedCategory, selectedStatus, sortBy]);
 
   // Form handlers
+  // Open Edit modal when navigated from Global Search Detail Modal
+  useEffect(() => {
+    const editId = location.state?.editProductId;
+    if (!editId || products.length === 0) return;
+
+    const target = products.find((p) => p.id === editId);
+    if (target) {
+      handleOpenEdit(target);
+      navigate(location.pathname, { replace: true, state: {} });
+    }
+  }, [location.state, products]);
+
   const handleOpenAdd = () => {
     setSelectedProduct(null);
     setFormData({
@@ -103,10 +165,93 @@ export const Products = () => {
       sku: `SKU-${Math.floor(1000 + Math.random() * 9000)}`,
       barcode: `890${Math.floor(1000000000 + Math.random() * 9000000000)}`,
       supplierId: suppliers[0]?.id || '',
-      image: 'https://images.unsplash.com/photo-1542838132-92c53300491e?w=400&auto=format&fit=crop&q=60'
+      category: categories[0]?.name || '',
+      image: ''
     });
+    setIsAddingCategory(false);
+    setNewCategoryName('');
     setFormErrors({});
     setIsAddEditOpen(true);
+  };
+
+  const handleAddCategory = async () => {
+    const name = newCategoryName.trim();
+    if (!name) return;
+    try {
+      const created = await addCategory(name);
+      setFormData(prev => ({ ...prev, category: created.name }));
+      setNewCategoryName('');
+      setIsAddingCategory(false);
+    } catch {
+      // Error toast is raised by the context; keep the input open.
+    }
+  };
+
+  const handleImageSelect = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (!IMAGE_ACCEPT.split(',').includes(file.type)) {
+      setFormErrors(prev => ({ ...prev, image: 'Please choose a JPG, PNG, WEBP or GIF image.' }));
+      return;
+    }
+
+    if (file.size > IMAGE_MAX_BYTES) {
+      setFormErrors(prev => ({ ...prev, image: 'Image must be 3 MB or smaller.' }));
+      return;
+    }
+
+    setFormErrors(prev => ({ ...prev, image: undefined }));
+    setCropFile(file);
+  };
+
+  // A previously cropped upload is stored as a relative /uploads URL. Resolve
+  // it before handing it to the cropper so it can be cropped again.
+  const handleCropRemoteImage = (imageValue = formData.image) => {
+    const url = imageValue?.trim();
+    if (!url) {
+      return false;
+    }
+
+    let isHttpImageUrl = false;
+    if (/^https?:\/\//i.test(url)) {
+      try {
+        const parsed = new URL(url);
+        isHttpImageUrl = ['http:', 'https:'].includes(parsed.protocol) && !!parsed.hostname && parsed.hostname !== '.';
+      } catch {
+        isHttpImageUrl = false;
+      }
+    }
+
+    const isStoredUpload = /^\/uploads\/[^?#]+/.test(url);
+    if (!isHttpImageUrl && !url.startsWith('data:image/') && !isStoredUpload) {
+      setFormErrors(prev => ({ ...prev, image: 'Enter a valid image URL that starts with http:// or https://.' }));
+      return false;
+    }
+
+    setFormErrors(prev => ({ ...prev, image: undefined }));
+    setCropImageSrc(resolveAssetUrl(url));
+    return true;
+  };
+
+  const handleCroppedProductImage = async (croppedFile) => {
+    setCropFile(null);
+    setCropImageSrc(null);
+    setIsUploadingImage(true);
+    setFormErrors(prev => ({ ...prev, image: undefined }));
+
+    try {
+      const response = await uploadService.image(croppedFile);
+      setFormData(prev => ({ ...prev, image: response.data.url }));
+    } catch (err) {
+      setFormErrors(prev => ({
+        ...prev,
+        image: err.response?.data?.detail || err.message || 'Image upload failed. Please try again.'
+      }));
+    } finally {
+      setIsUploadingImage(false);
+    }
   };
 
   const handleOpenEdit = (product) => {
@@ -119,12 +264,15 @@ export const Products = () => {
       description: product.description || '',
       purchasePrice: product.purchasePrice,
       sellingPrice: product.sellingPrice,
+      gstRate: String(product.gstRate ?? settings.store.taxRate ?? 5),
       currentStock: product.currentStock,
       minStockLevel: product.minStockLevel,
       supplierId: product.supplierId || '',
       expiryDate: product.expiryDate || '',
       image: product.image || ''
     });
+    setIsAddingCategory(false);
+    setNewCategoryName('');
     setFormErrors({});
     setIsAddEditOpen(true);
   };
@@ -133,6 +281,7 @@ export const Products = () => {
     const errors = {};
     if (!formData.name.trim()) errors.name = 'Product name is required';
     if (!formData.sku.trim()) errors.sku = 'SKU is required';
+    if (!formData.category) errors.category = 'Please select or add a category';
     if (!formData.purchasePrice || Number(formData.purchasePrice) < 0) errors.purchasePrice = 'Valid purchase price required';
     if (!formData.sellingPrice || Number(formData.sellingPrice) <= 0) errors.sellingPrice = 'Valid selling price required';
     if (formData.currentStock === '' || Number(formData.currentStock) < 0) errors.currentStock = 'Current stock must be 0 or more';
@@ -155,12 +304,14 @@ export const Products = () => {
       description: formData.description.trim(),
       purchasePrice: Number(formData.purchasePrice),
       sellingPrice: Number(formData.sellingPrice),
+      gstRate: Number(formData.gstRate),
       currentStock: Number(formData.currentStock),
       minStockLevel: Number(formData.minStockLevel),
       supplierId: formData.supplierId,
       supplierName: supplierObj ? supplierObj.name : 'Direct Supplier',
       expiryDate: formData.expiryDate,
-      image: formData.image || 'https://images.unsplash.com/photo-1542838132-92c53300491e?w=400&auto=format&fit=crop&q=60'
+      // No fabricated default image: products without a photo stay imageless.
+      image: formData.image || ''
     };
 
     if (selectedProduct) {
@@ -250,9 +401,9 @@ export const Products = () => {
               className="bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-300 rounded-xl px-3 py-2 focus:outline-none focus:border-blue-500"
             >
               <option value="All">All Categories</option>
-              {INITIAL_CATEGORIES.map((cat) => (
-                <option key={cat} value={cat}>
-                  {cat}
+              {categories.map((cat) => (
+                <option key={cat.id} value={cat.name}>
+                  {cat.name}
                 </option>
               ))}
             </select>
@@ -287,6 +438,8 @@ export const Products = () => {
               <option value="stock-asc">Stock (Low to High)</option>
               <option value="stock-desc">Stock (High to Low)</option>
               <option value="expiry-asc">Expiry Date (Earliest)</option>
+              <option value="date-asc">Date Added (Oldest)</option>
+              <option value="date-desc">Date Added (Newest)</option>
             </select>
           </div>
         </div>
@@ -331,11 +484,17 @@ export const Products = () => {
                     >
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-3">
-                          <img
-                            src={p.image}
-                            alt={p.name}
-                            className="w-10 h-10 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
-                          />
+                          {p.image ? (
+                            <img
+                              src={resolveAssetUrl(p.image)}
+                              alt={p.name}
+                              className="w-10 h-10 rounded-xl object-contain bg-slate-50 dark:bg-slate-800 ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 ring-1 ring-slate-200 dark:ring-slate-700 shrink-0 flex items-center justify-center">
+                              <Package className="w-4 h-4 text-slate-400" />
+                            </div>
+                          )}
                           <div className="min-w-0">
                             <span className="font-bold text-slate-900 dark:text-white block truncate max-w-xs">
                               {p.name}
@@ -429,10 +588,37 @@ export const Products = () => {
                 className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-soft hover:shadow-soft-lg transition-all flex flex-col"
               >
                 <div className="relative h-44 bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                  <img src={p.image} alt={p.name} className="w-full h-full object-cover" />
-                  <div className="absolute top-2.5 left-2.5">
-                    <Badge size="sm">{p.status}</Badge>
-                  </div>
+                  {p.image ? (
+                    <img src={resolveAssetUrl(p.image)} alt={p.name} className="w-full h-full object-contain" />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center">
+                      <Package className="w-10 h-10 text-slate-300 dark:text-slate-600" />
+                    </div>
+                  )}
+                  <span
+                    className={`absolute top-2.5 left-2.5 text-[10px] font-extrabold px-2 py-0.5 rounded-md text-white ${
+                      Number(p.currentStock) === 0
+                        ? 'bg-rose-600'
+                        : Number(p.currentStock) <= Number(p.minStockLevel)
+                          ? 'bg-amber-600'
+                          : 'bg-slate-900/80 backdrop-blur-sm'
+                    }`}
+                  >
+                    {p.currentStock} in stock
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => addToCart(p)}
+                    disabled={Number(p.currentStock) <= 0}
+                    title={Number(p.currentStock) <= 0 ? 'Out of stock' : 'Add to Cart'}
+                    className={`absolute top-2.5 right-2.5 p-1.5 rounded-lg text-white shadow-sm transition-colors ${
+                      Number(p.currentStock) <= 0
+                        ? 'bg-slate-400/80 cursor-not-allowed'
+                        : 'bg-blue-600 hover:bg-blue-700'
+                    }`}
+                  >
+                    <ShoppingCart className="w-3.5 h-3.5" />
+                  </button>
                   <div className="absolute bottom-2.5 right-2.5 bg-slate-900/80 backdrop-blur-sm text-white px-2 py-0.5 rounded-md text-[10px] font-bold">
                     Margin {margin}%
                   </div>
@@ -566,17 +752,69 @@ export const Products = () => {
               <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
                 Category *
               </label>
-              <select
-                value={formData.category}
-                onChange={(e) => setFormData({ ...formData, category: e.target.value })}
-                className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:border-blue-500"
-              >
-                {INITIAL_CATEGORIES.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
-                ))}
-              </select>
+              {isAddingCategory ? (
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newCategoryName}
+                    onChange={(e) => setNewCategoryName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddCategory();
+                      }
+                    }}
+                    placeholder="New category name"
+                    className="flex-1 px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:border-blue-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddCategory}
+                    disabled={!newCategoryName.trim()}
+                    className="px-3 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-xl"
+                  >
+                    Add
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsAddingCategory(false);
+                      setNewCategoryName('');
+                    }}
+                    className="px-3 py-2 text-xs text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <select
+                    value={formData.category}
+                    onChange={(e) => setFormData({ ...formData, category: e.target.value })}
+                    className={`flex-1 px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border rounded-xl focus:outline-none ${
+                      formErrors.category ? 'border-rose-500' : 'border-slate-200 dark:border-slate-700 focus:border-blue-500'
+                    }`}
+                  >
+                    <option value="">Select a category</option>
+                    {categories.map((cat) => (
+                      <option key={cat.id} value={cat.name}>
+                        {cat.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setIsAddingCategory(true)}
+                    className="flex items-center gap-1 px-3 py-2 text-xs font-semibold text-blue-600 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 rounded-xl whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> New
+                  </button>
+                </div>
+              )}
+              {formErrors.category && !isAddingCategory && (
+                <p className="text-[10px] text-rose-500 mt-1">{formErrors.category}</p>
+              )}
             </div>
 
             {/* Primary Supplier */}
@@ -637,6 +875,24 @@ export const Products = () => {
               )}
             </div>
 
+            {/* GST Slab */}
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                GST Slab (%) *
+              </label>
+              <select
+                value={formData.gstRate}
+                onChange={(e) => setFormData({ ...formData, gstRate: e.target.value })}
+                className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:border-blue-500"
+              >
+                {[0, 5, 12, 18, 28].map((rate) => (
+                  <option key={rate} value={String(rate)}>
+                    {rate}%
+                  </option>
+                ))}
+              </select>
+            </div>
+
             {/* Current Stock */}
             <div>
               <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
@@ -685,18 +941,109 @@ export const Products = () => {
               />
             </div>
 
-            {/* Image URL */}
-            <div>
+            {/* Product Image */}
+            <div className="md:col-span-2">
               <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                Product Image URL
+                Product Image
               </label>
-              <input
-                type="text"
-                value={formData.image}
-                onChange={(e) => setFormData({ ...formData, image: e.target.value })}
-                placeholder="https://..."
-                className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:border-blue-500"
-              />
+
+              <div className="flex items-start gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => handleCropRemoteImage(formData.image)}
+                  disabled={!formData.image || isUploadingImage}
+                  title={formData.image ? 'Click to crop this image again' : 'No image selected'}
+                  aria-label="Crop current product image"
+                  className="w-12 h-12 rounded-xl bg-slate-50 dark:bg-slate-800 ring-1 ring-slate-200 dark:ring-slate-700 flex items-center justify-center overflow-hidden shrink-0 disabled:cursor-default"
+                >
+                  {formData.image ? (
+                    <img
+                      src={resolveAssetUrl(formData.image)}
+                      alt="Product preview"
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <Package className="w-5 h-5 text-slate-300 dark:text-slate-600" />
+                  )}
+                </button>
+
+                <div className="flex-1 min-w-0 space-y-2">
+                  <div className="flex flex-wrap items-start gap-2">
+                    {/* Upload / Remove are stacked so Remove sits directly
+                        below the Upload Image button; the URL field takes
+                        the remaining width on desktop and wraps to a full
+                        line on narrow screens so the placeholder is never
+                        cut off. */}
+                    <div className="flex flex-col gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => imageInputRef.current?.click()}
+                        data-skip-image-url-crop="true"
+                        disabled={isUploadingImage}
+                        className="flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-blue-600 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 disabled:opacity-60 rounded-xl"
+                      >
+                        {isUploadingImage ? (
+                          <><Loader2 className="w-3.5 h-3.5 animate-spin" /> Uploading...</>
+                        ) : (
+                          <><ImagePlus className="w-3.5 h-3.5" /> Upload Image</>
+                        )}
+                      </button>
+
+                      {formData.image && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormData(prev => ({ ...prev, image: '' }));
+                            setFormErrors(prev => ({ ...prev, image: undefined }));
+                          }}
+                          data-skip-image-url-crop="true"
+                          className="flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-xl"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+
+                    <input
+                      type="text"
+                      value={formData.image}
+                      onChange={(e) => {
+                        imageUrlDirtyRef.current = true;
+                        setFormData(prev => ({ ...prev, image: e.target.value }));
+                        setFormErrors(prev => ({ ...prev, image: undefined }));
+                      }}
+                      onBlur={(e) => {
+                        if (e.relatedTarget?.dataset?.skipImageUrlCrop) return;
+                        if (!imageUrlDirtyRef.current) return;
+                        imageUrlDirtyRef.current = false;
+                        handleCropRemoteImage(e.target.value);
+                      }}
+                      onPaste={(e) => {
+                        const pastedValue = e.clipboardData.getData('text').trim();
+                        if (!pastedValue) return;
+                        e.preventDefault();
+                        imageUrlDirtyRef.current = false;
+                        setFormData(prev => ({ ...prev, image: pastedValue }));
+                        handleCropRemoteImage(pastedValue);
+                      }}
+                      placeholder="Or paste an image URL (https://...)"
+                      className="flex-1 min-w-[200px] px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+
+                  <input
+                    ref={imageInputRef}
+                    type="file"
+                    accept={IMAGE_ACCEPT}
+                    onChange={handleImageSelect}
+                    className="hidden"
+                  />
+
+                  {formErrors.image && (
+                    <p className="text-[10px] text-rose-500">{formErrors.image}</p>
+                  )}
+                </div>
+              </div>
             </div>
 
             {/* Description */}
@@ -742,11 +1089,17 @@ export const Products = () => {
         >
           <div className="space-y-4">
             <div className="flex items-start gap-4">
-              <img
-                src={selectedProduct.image}
-                alt={selectedProduct.name}
-                className="w-24 h-24 rounded-2xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shadow-sm shrink-0"
-              />
+              {selectedProduct.image ? (
+                <img
+                  src={resolveAssetUrl(selectedProduct.image)}
+                  alt={selectedProduct.name}
+                  className="w-24 h-24 rounded-2xl object-contain bg-slate-50 dark:bg-slate-800 ring-1 ring-slate-200 dark:ring-slate-700 shadow-sm shrink-0"
+                />
+              ) : (
+                <div className="w-24 h-24 rounded-2xl bg-slate-100 dark:bg-slate-800 ring-1 ring-slate-200 dark:ring-slate-700 shrink-0 flex items-center justify-center">
+                  <Package className="w-7 h-7 text-slate-300 dark:text-slate-600" />
+                </div>
+              )}
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2">
                   <Badge size="sm">{selectedProduct.category}</Badge>
@@ -790,6 +1143,12 @@ export const Products = () => {
                 <span className="text-[10px] text-slate-400 block uppercase font-bold">Selling Price</span>
                 <span className="font-bold text-blue-600 dark:text-blue-400 mt-0.5 block">
                   {formatCurrency(selectedProduct.sellingPrice, settings.store.currency)}
+                </span>
+              </div>
+              <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl">
+                <span className="text-[10px] text-slate-400 block uppercase font-bold">GST Slab</span>
+                <span className="font-bold text-slate-900 dark:text-white mt-0.5 block">
+                  {selectedProduct.gstRate ?? settings.store.taxRate ?? 5}%
                 </span>
               </div>
               <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl">
@@ -841,6 +1200,21 @@ export const Products = () => {
         title="Delete Product"
         message={`Are you sure you want to permanently delete "${selectedProduct?.name}" (SKU: ${selectedProduct?.sku})? This will remove it from future sales registers.`}
         confirmText="Confirm Delete"
+      />
+
+      {/* Product Image Cropper */}
+      <ImageCropModal
+        file={cropFile}
+        imageSrc={cropImageSrc}
+        isOpen={!!cropFile || !!cropImageSrc}
+        onCancel={() => {
+          setCropFile(null);
+          setCropImageSrc(null);
+        }}
+        onCropComplete={handleCroppedProductImage}
+        aspectRatio={1}
+        cropShape="rect"
+        title="Crop Product Image"
       />
     </div>
   );

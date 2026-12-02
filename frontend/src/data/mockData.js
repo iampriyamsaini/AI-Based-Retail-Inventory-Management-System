@@ -770,19 +770,24 @@ export const ANOMALY_RECORDS = [
   }
 ];
 
+// NOTE: Store profile, current user identity and team members are NOT defined here.
+// They are loaded from the backend (business-scoped) and must never be fabricated
+// locally. Only structural UI defaults (currency formatting, preferences) live here.
 export const INITIAL_SETTINGS = {
   store: {
-    name: "Stockify Supermart & Retail Hub",
-    storeCode: "STK-BLR-04",
-    gstNumber: "29AABCU9603R1ZM",
+    name: "",
+    storeCode: "",
+    gstNumber: "",
     currency: "₹",
     currencyCode: "INR",
-    taxRate: 5, // default 5%
-    phone: "+91 80 4123 9900",
-    email: "contact@stockify-retail.com",
-    address: "42 Outer Ring Road, Bellandur, Bengaluru, Karnataka - 560103",
-    receiptHeader: "Thank you for shopping at Stockify Supermart!",
-    receiptFooter: "Goods once sold can be exchanged within 7 days with valid receipt."
+    taxRate: null,
+    phone: "",
+    email: "",
+    address: "",
+    receiptHeader: "",
+    receiptFooter: "",
+    timezone: "",
+    weekStartsOn: 0
   },
   preferences: {
     lowStockThresholdGlobal: 15,
@@ -794,18 +799,14 @@ export const INITIAL_SETTINGS = {
     compactView: false
   },
   currentUser: {
-    id: "USR-001",
-    name: "Priyam Saini",
-    email: "priyam.saini@stockify.io",
-    role: "Admin", // 'Admin', 'Manager', 'Staff'
-    designation: "Principal Inventory Director",
-    department: "Operations & Supply Chain",
-    avatar: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&auto=format&fit=crop&q=80"
+    id: "",
+    name: "",
+    email: "",
+    role: "",
+    designation: "",
+    department: "",
+    avatar: "",
+    avatarUrl: ""
   },
-  teamMembers: [
-    { id: "USR-001", name: "Priyam Saini", email: "priyam.saini@stockify.io", role: "Admin", status: "Active" },
-    { id: "USR-002", name: "Sunil Hegde", email: "sunil.hegde@stockify.io", role: "Manager", status: "Active" },
-    { id: "USR-003", name: "Rajesh Kumar", email: "rajesh.pos@stockify.io", role: "Staff", status: "Active" },
-    { id: "USR-004", name: "Pooja Singh", email: "pooja.singh@stockify.io", role: "Staff", status: "Active" }
-  ]
+  teamMembers: []
 };

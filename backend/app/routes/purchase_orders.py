@@ -1,17 +1,20 @@
 
+import secrets
 from fastapi import APIRouter, HTTPException, Depends
-from app.dependencies import get_current_user, require_roles
+from app.dependencies import get_current_user, require_roles, get_business_id
 from pydantic import BaseModel, Field, StrictInt, field_validator
 from datetime import datetime
 from typing import List
 from pymongo import ReturnDocument
 from pymongo.errors import PyMongoError, DuplicateKeyError
 from app.database import db, client
+from app.routes.products import create_catalog_product
+from app.routes.settings import ALLOWED_GST_RATES
+from app.timeutils import local_date, resolve_timezone
 
 router = APIRouter(
     prefix="/purchase-orders",
-    tags=["Purchase Orders"],
-    dependencies=[Depends(get_current_user)]
+    tags=["Purchase Orders"]
 )
 
 purchase_orders_collection = db["purchase_orders"]
@@ -21,13 +24,44 @@ transactions_collection = db["transactions"]
 po_counters_collection = db["po_counters"]
 
 
+def resolve_line_gst_rate(explicit, fallback=0):
+    """Validate a PO line's GST rate against the documented slabs.
+
+    A missing/blank value falls back (0 by default); an invalid value is
+    rejected so a corrupt tax rate never reaches a purchase order total.
+    """
+    rate = explicit
+
+    if rate is None or rate == "":
+        rate = fallback
+
+    if (
+        isinstance(rate, bool)
+        or not isinstance(rate, (int, float))
+        or rate not in ALLOWED_GST_RATES
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="GST rate must be 0, 5, 12, 18 or 28"
+        )
+
+    return float(rate)
+
+
 class PurchaseOrderItem(BaseModel):
-    productId: str
+    # productId is optional: a manually entered line item has no catalog
+    # product yet and is flagged with isManual=True.
+    productId: str | None = None
     name: str | None = None
     quantity: StrictInt = Field(gt=0)
     unitCost: float = Field(ge=0, allow_inf_nan=False)
     totalCost: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     receivedQuantity: StrictInt = Field(default=0, ge=0)
+    isManual: bool = False
+    sku: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=1000)
+    category: str | None = Field(default=None, max_length=100)
+    gstRate: float | None = None
 
     @field_validator("unitCost", "totalCost", mode="before")
     @classmethod
@@ -37,6 +71,17 @@ class PurchaseOrderItem(BaseModel):
 
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("Cost must be a valid number")
+
+        return value
+
+    @field_validator("gstRate", mode="before")
+    @classmethod
+    def validate_gst_rate(cls, value):
+        if value is None or value == "":
+            return None
+
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("GST rate must be a valid number")
 
         return value
 
@@ -58,13 +103,42 @@ class PurchaseOrderRequest(BaseModel):
         return value
 
 
-
 class StatusRequest(BaseModel):
     status: str
 
 
+class ManualItemResolution(BaseModel):
+    """How to resolve a manually entered PO line item at receiving time.
+
+    action "link"   -> map the line to an existing catalog product (productId).
+    action "create" -> intentionally create a new catalog product for the line,
+                       using the supplied (or line's) SKU and selling price.
+    """
+    action: str
+    productId: str | None = None
+    sku: str | None = Field(default=None, max_length=100)
+    sellingPrice: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False
+    )
+
+
 class ReceiveRequest(BaseModel):
     receivedQuantities: dict[str, StrictInt]
+    manualItemResolutions: dict[str, ManualItemResolution] = Field(
+        default_factory=dict
+    )
+
+
+def is_manual_item(item):
+    return bool(item.isManual) or not item.productId
+
+
+def is_manual_line(item):
+    """True when a stored PO line is a manually entered (non-catalog) item."""
+    if item.get("isManual"):
+        return True
+
+    return str(item.get("productId", "")).startswith("MANUAL-")
 
 
 def clean_document(document):
@@ -73,10 +147,121 @@ def clean_document(document):
     return document
 
 
+def resolve_manual_line_target(item, resolution, business_id, order, session):
+    """Map a manually entered PO line to a catalog product at receiving time.
 
+    Returns (product, created) where `created` marks a freshly created catalog
+    product. A line must never be received into inventory silently; the caller
+    must either link it to an existing product or intentionally create one, and
+    duplicate catalog products are rejected.
+    """
+    manual_id = item["productId"]
+
+    if not resolution:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Manual item '{item.get('name') or manual_id}' needs a "
+                "resolution: link it to an existing product or create a new one."
+            )
+        )
+
+    if resolution.action == "link":
+        if not resolution.productId:
+            raise HTTPException(
+                status_code=400,
+                detail="Select an existing product to link this manual item to."
+            )
+
+        product = products_collection.find_one(
+            {"id": resolution.productId, "businessId": business_id},
+            session=session
+        )
+
+        if not product:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Product not found: {resolution.productId}"
+            )
+
+        return product, False
+
+    if resolution.action == "create":
+        sku = (resolution.sku or item.get("sku") or "").strip()
+
+        if not sku:
+            raise HTTPException(
+                status_code=400,
+                detail="A SKU is required to create a new catalog product."
+            )
+
+        duplicate = products_collection.find_one(
+            {"sku": sku, "businessId": business_id},
+            session=session
+        )
+
+        if duplicate:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"A product with SKU {sku} already exists. "
+                    "Link this item to it instead of creating a duplicate."
+                )
+            )
+
+        duplicate_name = products_collection.find_one(
+            {"name": item.get("name"), "businessId": business_id},
+            session=session
+        )
+
+        if duplicate_name:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"A product named '{item.get('name')}' already exists. "
+                    "Link this item to it instead of creating a duplicate."
+                )
+            )
+
+        unit_cost = float(item.get("unitCost", 0))
+        selling_price = (
+            float(resolution.sellingPrice)
+            if resolution.sellingPrice is not None
+            else unit_cost
+        )
+
+        product = create_catalog_product(
+            business_id,
+            {
+                "name": item.get("name"),
+                "sku": sku,
+                "barcode": "",
+                "category": item.get("category") or "Uncategorized",
+                "description": item.get("description") or "",
+                "purchasePrice": unit_cost,
+                "sellingPrice": selling_price,
+                "gstRate": item.get("gstRate", 0),
+                "currentStock": 0,
+                "minStockLevel": item.get("minStockLevel", 0),
+                "supplierId": order.get("supplierId"),
+                "supplierName": order.get("supplierName"),
+                "expiryDate": "",
+                "image": ""
+            },
+            session=session
+        )
+
+        return product, True
+
+    raise HTTPException(
+        status_code=400,
+        detail="Manual item resolution action must be 'link' or 'create'."
+    )
 
 
 def get_next_po_number():
+    # PO numbers are globally unique (the purchase_orders collection has a
+    # unique index on poNumber), so the counter is shared across businesses.
     current_year = datetime.utcnow().year
     year_prefix = f"PO-{current_year}-"
 
@@ -118,26 +303,25 @@ def get_next_po_number():
     return f"{year_prefix}{counter['sequence']:03d}"
 
 
-
-
-
-
 @router.get("/")
-def get_purchase_orders():
+def get_purchase_orders(current_user=Depends(get_current_user)):
+    business_id = get_business_id(current_user)
+
     orders = list(
-        purchase_orders_collection.find().sort("_id", -1)
+        purchase_orders_collection.find(
+            {"businessId": business_id}
+        ).sort("_id", -1)
     )
 
     return [clean_document(order) for order in orders]
 
 
-@router.post(
-    "/",
-    dependencies=[Depends(require_roles("Admin", "Manager"))]
-)
-def create_purchase_order(data: PurchaseOrderRequest):
+@router.post("/")
+def create_purchase_order(data: PurchaseOrderRequest, current_user=Depends(require_roles("Admin", "Manager"))):
+    business_id = get_business_id(current_user)
+
     supplier = suppliers_collection.find_one(
-        {"id": data.supplierId}
+        {"id": data.supplierId, "businessId": business_id}
     )
 
     if not supplier:
@@ -145,9 +329,6 @@ def create_purchase_order(data: PurchaseOrderRequest):
 
     if supplier.get("status") != "Active":
         raise HTTPException(status_code=400, detail="Supplier is inactive")
-
-
-
 
     try:
         expected_date = datetime.strptime(data.expectedDelivery, "%Y-%m-%d")
@@ -157,16 +338,19 @@ def create_purchase_order(data: PurchaseOrderRequest):
             detail="Expected delivery date must be in YYYY-MM-DD format"
         )
 
-    if expected_date.date() < datetime.utcnow().date():
+    # The "today" a purchase order is checked against and dated by is the
+    # business's local calendar day, never the UTC (or server) day.
+    business_today = local_date(datetime.utcnow(), resolve_timezone(current_user))
+
+    if expected_date.date() < business_today:
         raise HTTPException(
             status_code=400,
             detail="Expected delivery date cannot be in the past"
         )
 
-
-
-
-    product_ids = [item.productId for item in data.items]
+    product_ids = [
+        item.productId for item in data.items if not is_manual_item(item)
+    ]
 
     if len(product_ids) != len(set(product_ids)):
         raise HTTPException(
@@ -175,30 +359,63 @@ def create_purchase_order(data: PurchaseOrderRequest):
         )
 
     validated_items = []
-    calculated_total = 0
+    calculated_total = 0.0
 
     for item in data.items:
-        product = products_collection.find_one(
-            {"id": item.productId}
-        )
+        quantity = item.quantity
+        unit_cost = float(item.unitCost)
+        line_total = round(quantity * unit_cost, 2)
 
-        if not product:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Product not found: {item.productId}"
+        if is_manual_item(item):
+            # A manually entered product that is not (yet) in the catalog.
+            # It is stored on the purchase order only. No catalog product is
+            # created here so inventory is never changed implicitly.
+            name = (item.name or "").strip()
+
+            if not name:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Product name is required for manually entered items"
+                )
+
+            validated_items.append({
+                # Synthetic, unique line id used to reference this line during
+                # receiving without inventing a catalog product id.
+                "productId": f"MANUAL-{secrets.token_hex(8)}",
+                "isManual": True,
+                "name": name,
+                "sku": (item.sku or "").strip() or None,
+                "description": (item.description or "").strip() or None,
+                "category": (item.category or "").strip() or None,
+                "gstRate": resolve_line_gst_rate(item.gstRate),
+                "quantity": quantity,
+                "unitCost": unit_cost,
+                "totalCost": line_total,
+                "receivedQuantity": 0,
+            })
+        else:
+            product = products_collection.find_one(
+                {"id": item.productId, "businessId": business_id}
             )
 
-        total_cost = round(item.quantity * item.unitCost, 2)
-        calculated_total += total_cost
+            if not product:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Product not found: {item.productId}"
+                )
 
-        validated_items.append({
-            "productId": product["id"],
-            "name": product["name"],
-            "quantity": item.quantity,
-            "unitCost": item.unitCost,
-            "totalCost": total_cost,
-            "receivedQuantity": 0
-        })
+            validated_items.append({
+                "productId": product["id"],
+                "isManual": False,
+                "name": product["name"],
+                "sku": product.get("sku"),
+                "quantity": quantity,
+                "unitCost": unit_cost,
+                "totalCost": line_total,
+                "receivedQuantity": 0,
+            })
+
+        calculated_total += line_total
 
     calculated_total = round(calculated_total, 2)
 
@@ -216,12 +433,13 @@ def create_purchase_order(data: PurchaseOrderRequest):
         "supplierId": supplier["id"],
         "supplierName": supplier["name"],
         "status": "Pending",
-        "orderDate": now.strftime("%Y-%m-%d"),
+        "orderDate": business_today.isoformat(),
         "expectedDelivery": data.expectedDelivery,
         "deliveredDate": None,
         "totalAmount": calculated_total,
         "notes": data.notes,
-        "items": validated_items
+        "items": validated_items,
+        "businessId": business_id
     }
 
     purchase_orders_collection.insert_one(order)
@@ -229,18 +447,19 @@ def create_purchase_order(data: PurchaseOrderRequest):
     return clean_document(order)
 
 
-@router.put(
-    "/{po_id}/status",
-    dependencies=[Depends(require_roles("Admin", "Manager"))]
-)
-def update_purchase_order_status(po_id: str, data: StatusRequest):
+@router.put("/{po_id}/status")
+def update_purchase_order_status(po_id: str, data: StatusRequest, current_user=Depends(require_roles("Admin", "Manager"))):
+    business_id = get_business_id(current_user)
+
     if data.status not in ["Approved", "Rejected"]:
         raise HTTPException(
             status_code=400,
             detail="Status must be Approved or Rejected"
         )
 
-    order = purchase_orders_collection.find_one({"id": po_id})
+    order = purchase_orders_collection.find_one(
+        {"id": po_id, "businessId": business_id}
+    )
 
     if not order:
         raise HTTPException(status_code=404, detail="Purchase Order not found")
@@ -252,7 +471,7 @@ def update_purchase_order_status(po_id: str, data: StatusRequest):
         )
 
     result = purchase_orders_collection.update_one(
-        {"id": po_id, "status": "Pending"},
+        {"id": po_id, "businessId": business_id, "status": "Pending"},
         {"$set": {"status": data.status}}
     )
 
@@ -263,21 +482,19 @@ def update_purchase_order_status(po_id: str, data: StatusRequest):
         )
 
     return clean_document(
-        purchase_orders_collection.find_one({"id": po_id})
+        purchase_orders_collection.find_one(
+            {"id": po_id, "businessId": business_id}
+        )
     )
 
 
-
-
-@router.post(
-    "/{po_id}/receive",
-    dependencies=[Depends(require_roles("Admin", "Manager"))]
-)
-def receive_purchase_order_items(po_id: str, data: ReceiveRequest):
+@router.post("/{po_id}/receive")
+def receive_purchase_order_items(po_id: str, data: ReceiveRequest, current_user=Depends(require_roles("Admin", "Manager"))):
+    business_id = get_business_id(current_user)
 
     def transaction_work(session):
         order = purchase_orders_collection.find_one(
-            {"id": po_id},
+            {"id": po_id, "businessId": business_id},
             session=session
         )
 
@@ -339,16 +556,29 @@ def receive_purchase_order_items(po_id: str, data: ReceiveRequest):
             quantity = data.receivedQuantities.get(item["productId"], 0)
 
             if quantity > 0:
-                product = products_collection.find_one(
-                    {"id": item["productId"]},
-                    session=session
-                )
-
-                if not product:
-                    raise HTTPException(
-                        status_code=404,
-                        detail=f"Product not found: {item['productId']}"
+                if is_manual_line(item):
+                    resolution = data.manualItemResolutions.get(
+                        item["productId"]
                     )
+                    product, created = resolve_manual_line_target(
+                        item, resolution, business_id, order, session
+                    )
+
+                    if created:
+                        updated_item["createdProductId"] = product["id"]
+                    else:
+                        updated_item["linkedProductId"] = product["id"]
+                else:
+                    product = products_collection.find_one(
+                        {"id": item["productId"], "businessId": business_id},
+                        session=session
+                    )
+
+                    if not product:
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"Product not found: {item['productId']}"
+                        )
 
                 previous = product.get("currentStock", 0)
                 updated = previous + quantity
@@ -363,6 +593,7 @@ def receive_purchase_order_items(po_id: str, data: ReceiveRequest):
                 result = products_collection.update_one(
                     {
                         "_id": product["_id"],
+                        "businessId": business_id,
                         "currentStock": previous
                     },
                     {
@@ -396,7 +627,8 @@ def receive_purchase_order_items(po_id: str, data: ReceiveRequest):
                         "updatedStock": updated,
                         "date": now.strftime("%Y-%m-%d %H:%M"),
                         "reason": f"PO Goods Received - {order['poNumber']}",
-                        "performedBy": "Receiving Staff"
+                        "performedBy": "Receiving Staff",
+                        "businessId": business_id
                     },
                     session=session
                 )
@@ -416,11 +648,14 @@ def receive_purchase_order_items(po_id: str, data: ReceiveRequest):
         }
 
         if all_received:
-            update_fields["deliveredDate"] = datetime.utcnow().strftime("%Y-%m-%d")
+            update_fields["deliveredDate"] = local_date(
+                datetime.utcnow(), resolve_timezone(current_user)
+            ).isoformat()
 
         result = purchase_orders_collection.update_one(
             {
                 "_id": order["_id"],
+                "businessId": business_id,
                 "status": order["status"],
                 "items": order["items"]
             },
@@ -435,7 +670,7 @@ def receive_purchase_order_items(po_id: str, data: ReceiveRequest):
             )
 
         return purchase_orders_collection.find_one(
-            {"id": po_id},
+            {"id": po_id, "businessId": business_id},
             session=session
         )
 
@@ -448,25 +683,16 @@ def receive_purchase_order_items(po_id: str, data: ReceiveRequest):
     except HTTPException:
         raise
 
-    except PyMongoError as error:
+    except PyMongoError:
         raise HTTPException(
             status_code=500,
-            detail=f"Goods receiving failed: {str(error)}"
+            detail="Goods receiving failed. Please try again."
         )
 
 
-
-
-
-
-
-
-
-@router.post(
-    "/migrate",
-    dependencies=[Depends(require_roles("Admin"))]
-)
-def migrate_purchase_orders(orders: List[dict]):
+@router.post("/migrate")
+def migrate_purchase_orders(orders: List[dict], current_user=Depends(require_roles("Admin"))):
+    business_id = get_business_id(current_user)
     migrated = 0
     skipped = 0
 
@@ -477,12 +703,12 @@ def migrate_purchase_orders(orders: List[dict]):
             skipped += 1
             continue
 
-        if purchase_orders_collection.find_one({"id": str(order_id)}):
+        if purchase_orders_collection.find_one({"id": str(order_id), "businessId": business_id}):
             skipped += 1
             continue
 
         supplier = suppliers_collection.find_one(
-            {"id": order.get("supplierId")}
+            {"id": order.get("supplierId"), "businessId": business_id}
         )
 
         if not supplier:
@@ -493,7 +719,7 @@ def migrate_purchase_orders(orders: List[dict]):
 
         for item in order.get("items", []):
             product = products_collection.find_one(
-                {"id": item.get("productId")}
+                {"id": item.get("productId"), "businessId": business_id}
             )
 
             if not product:
@@ -505,7 +731,9 @@ def migrate_purchase_orders(orders: List[dict]):
             continue
 
         order.pop("_id", None)
+        order.pop("businessId", None)
         order["id"] = str(order_id)
+        order["businessId"] = business_id
 
         purchase_orders_collection.insert_one(order)
         migrated += 1

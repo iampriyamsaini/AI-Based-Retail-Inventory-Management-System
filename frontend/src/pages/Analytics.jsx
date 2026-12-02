@@ -1,13 +1,14 @@
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
-import { ANOMALY_RECORDS } from '../data/mockData';
+import { analyticsService } from '../services/api';
+import { formatCurrency, makeZonedPartsReader } from '../utils/formatters';
 import {
   TrendingUp,
   TrendingDown,
   Activity,
-  Sparkles,
-  CheckCircle2
+  CheckCircle2,
+  RotateCcw
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -15,6 +16,7 @@ import {
   Area,
   BarChart,
   Bar,
+  Cell,
   XAxis,
   YAxis,
   Tooltip,
@@ -22,137 +24,156 @@ import {
 } from 'recharts';
 
 export const Analytics = () => {
-  const { sales, products } = useApp();
+  const { sales, products, returns, settings, addToast, salesSummary } = useApp();
 
   const [timeframe, setTimeframe] = useState('monthly');
-  const [anomalies, setAnomalies] = useState(ANOMALY_RECORDS);
+  const [anomalies, setAnomalies] = useState([]);
+  const [anomaliesLoading, setAnomaliesLoading] = useState(true);
+  const [hasSufficientAnomalyData, setHasSufficientAnomalyData] = useState(true);
 
-  // Revenue Trend - Actual MongoDB Sales Data
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadAnomalies = async () => {
+      try {
+        setAnomaliesLoading(true);
+        const response = await analyticsService.getAnomalies();
+
+        if (!cancelled) {
+          setAnomalies(response.data?.anomalies || []);
+          if (typeof response.data?.hasSufficientData === 'boolean') {
+            setHasSufficientAnomalyData(response.data.hasSufficientData);
+          }
+        }
+      } catch (error) {
+        if (!cancelled) {
+          addToast('Unable to load unusual sales activity.', 'error');
+        }
+      } finally {
+        if (!cancelled) {
+          setAnomaliesLoading(false);
+        }
+      }
+    };
+
+    loadAnomalies();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Refund-adjusted revenue trend for the active horizon. Every bucket comes
+  // from the same server-side figures as the KPI cards and the Dashboard, so
+  // Sales Analytics can never disagree with the rest of the app.
   const trendData = useMemo(() => {
-    const parseSaleDate = (dateString) => {
-      if (!dateString) return null;
+    const parseDateTime = (value) => {
+      if (!value) return null;
 
-      const parsed = new Date(
-        `${String(dateString).replace(' ', 'T')}:00Z`
-      );
+      if (value instanceof Date) return value;
+
+      const text = String(value);
+
+      const normalized = text.includes('T')
+        ? text
+        : text.length === 10
+          ? `${text}T00:00:00`
+          : `${text.replace(' ', 'T')}:00`;
+
+      const withZone = /(?:Z|[+-]\d{2}:?\d{2})$/.test(normalized)
+        ? normalized
+        : `${normalized}Z`;
+
+      const parsed = new Date(withZone);
 
       return Number.isNaN(parsed.getTime()) ? null : parsed;
     };
 
-    const validSales = sales
-      .map(sale => ({
-        date: parseSaleDate(sale.date),
-        revenue: Number(sale.total) || 0
-      }))
-      .filter(sale => sale.date !== null);
+    const round2 = (value) => Math.round(value * 100) / 100;
 
-    // Daily View - Hourly Revenue
+    // Today — hourly gross sales against refunds completed today.
     if (timeframe === 'daily') {
       const buckets = Array.from({ length: 24 }, (_, hour) => ({
         label: `${String(hour).padStart(2, '0')}:00`,
         revenue: 0,
+        gross: 0,
+        refunds: 0,
         transactions: 0
       }));
 
-      const today = new Date();
+      // "Today" and the hourly buckets are evaluated in the business's own
+      // timezone (from the signed-in profile), not the browser's, so the
+      // hourly chart cannot be shifted by the device's clock.
+      const toParts = makeZonedPartsReader();
+      const today = toParts(new Date());
 
-      validSales.forEach(sale => {
-        const date = sale.date;
+      const isToday = (date) => {
+        if (!date || !today) return false;
 
-        if (
-          date.getFullYear() === today.getFullYear() &&
-          date.getMonth() === today.getMonth() &&
-          date.getDate() === today.getDate()
-        ) {
-          const hour = date.getHours();
+        const parts = toParts(date);
 
-          buckets[hour].revenue += sale.revenue;
-          buckets[hour].transactions += 1;
-        }
+        return !!parts
+          && parts.year === today.year
+          && parts.month === today.month
+          && parts.day === today.day;
+      };
+
+      sales.forEach(sale => {
+        const date = parseDateTime(sale.date);
+
+        if (!isToday(date)) return;
+
+        const bucket = buckets[toParts(date).hour];
+
+        bucket.gross += Number(sale.total) || 0;
+        bucket.transactions += 1;
       });
 
-      return buckets;
+      returns.forEach(record => {
+        if (record.refundStatus !== 'Refunded' || !record.refundCompletedAt) return;
+
+        const date = parseDateTime(record.refundCompletedAt);
+
+        if (!isToday(date)) return;
+
+        buckets[toParts(date).hour].refunds += Number(record.refundAmount) || 0;
+      });
+
+      return buckets.map(bucket => ({
+        ...bucket,
+        revenue: round2(bucket.gross - bucket.refunds)
+      }));
     }
 
-    // Weekly View - Last 7 Days
-    if (timeframe === 'weekly') {
-      const today = new Date();
-
-      const buckets = Array.from({ length: 7 }, (_, index) => {
-        const date = new Date(today);
-
-        date.setHours(0, 0, 0, 0);
-        date.setDate(today.getDate() - (6 - index));
-
-        return {
-          dateKey: `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`,
-          label: date.toLocaleDateString('en-IN', {
+    // Weekly / Monthly / Yearly — straight from the server-side series.
+    const series = timeframe === 'weekly'
+      ? (salesSummary?.daily || []).map(entry => ({
+          label: new Date(`${entry.date}T00:00:00`).toLocaleDateString('en-IN', {
             weekday: 'short'
           }),
-          revenue: 0,
-          transactions: 0
-        };
-      });
+          gross: Number(entry.grossSales || 0),
+          refunds: Number(entry.completedRefunds || 0),
+          revenue: Number(entry.netSales || 0)
+        }))
+      : timeframe === 'yearly'
+        ? (salesSummary?.yearly || []).map(entry => ({
+            label: String(entry.year),
+            gross: Number(entry.grossSales || 0),
+            refunds: Number(entry.completedRefunds || 0),
+            revenue: Number(entry.netSales || 0)
+          }))
+        : (salesSummary?.monthly || []).map(entry => ({
+            label: new Date(`${entry.month}-01T00:00:00`).toLocaleDateString('en-IN', {
+              month: 'short'
+            }),
+            gross: Number(entry.grossSales || 0),
+            refunds: Number(entry.completedRefunds || 0),
+            revenue: Number(entry.netSales || 0)
+          }));
 
-      validSales.forEach(sale => {
-        const date = sale.date;
-
-        const key = `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
-
-        const bucket = buckets.find(item => item.dateKey === key);
-
-        if (bucket) {
-          bucket.revenue += sale.revenue;
-          bucket.transactions += 1;
-        }
-      });
-
-      return buckets.map(({ label, revenue, transactions }) => ({
-        label,
-        revenue,
-        transactions
-      }));
-    }
-
-    // Monthly View - Last 7 Months
-    const today = new Date();
-
-    const buckets = Array.from({ length: 7 }, (_, index) => {
-      const date = new Date(
-        today.getFullYear(),
-        today.getMonth() - (6 - index),
-        1
-      );
-
-      return {
-        monthKey: `${date.getFullYear()}-${date.getMonth()}`,
-        label: date.toLocaleDateString('en-IN', {
-          month: 'short'
-        }),
-        revenue: 0,
-        transactions: 0
-      };
-    });
-
-    validSales.forEach(sale => {
-      const date = sale.date;
-
-      const key = `${date.getFullYear()}-${date.getMonth()}`;
-
-      const bucket = buckets.find(item => item.monthKey === key);
-
-      if (bucket) {
-        bucket.revenue += sale.revenue;
-        bucket.transactions += 1;
-      }
-    });
-
-    return buckets.map(({ label, revenue, transactions }) => ({
-      label,
-      revenue,
-      transactions
-    }));
-  }, [sales, timeframe]);
+    return series;
+  }, [sales, returns, salesSummary, timeframe]);
 
   // Best Selling vs Least Selling Products
   const productPerformances = useMemo(() => {
@@ -198,6 +219,41 @@ export const Analytics = () => {
 
 
 
+
+
+
+
+  // Refund-adjusted financial figures for the active timeframe.
+  //
+  // Gross Sales  = invoice value recorded in the period.
+  // Completed Refunds = refunds whose status became "Refunded" in the period
+  //                     (dated by refundCompletedAt, never the invoice date).
+  // Net Sales    = Gross Sales - Completed Refunds.
+  // Wastage Loss = inventory cost of damaged/expired stock written off, an
+  //                expense tracked separately from revenue.
+  //
+  // All four come from the same server-side summary the Dashboard uses, so a
+  // pending or rejected refund never reduces revenue and the two pages can
+  // never disagree.
+  const financialSummary = useMemo(() => {
+    const periodKey = timeframe === 'daily' ? 'today' : timeframe;
+    const period = salesSummary?.periods?.[periodKey] || {};
+
+    const round2 = (value) => Math.round(value * 100) / 100;
+
+    const grossSales = Number(period.grossSales || 0);
+    const completedRefunds = Number(period.completedRefunds || 0);
+    const netSales = Number(period.netSales ?? grossSales - completedRefunds);
+    const wastageLoss = Number(period.wastageLoss || 0);
+
+    return {
+      grossSales: round2(grossSales),
+      completedRefunds: round2(completedRefunds),
+      netSales: round2(netSales),
+      wastageLoss: round2(wastageLoss),
+      returnRate: grossSales > 0 ? (completedRefunds / grossSales) * 100 : 0
+    };
+  }, [salesSummary, timeframe]);
 
 
 
@@ -250,14 +306,13 @@ export const Analytics = () => {
 
 
 
-  const handleVerifyAnomaly = (id) => {
-    setAnomalies(prev =>
-      prev.map(anomaly =>
-        anomaly.id === id
-          ? { ...anomaly, status: 'Resolved' }
-          : anomaly
-      )
-    );
+  const handleVerifyAnomaly = async (id) => {
+    try {
+      await analyticsService.acknowledgeAnomaly(id);
+      setAnomalies(prev => prev.filter(anomaly => anomaly.id !== id));
+    } catch (error) {
+      addToast('Unable to acknowledge this anomaly.', 'error');
+    }
   };
 
   return (
@@ -276,7 +331,7 @@ export const Analytics = () => {
         </div>
 
         <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-1 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold self-start sm:self-auto">
-          {['daily', 'weekly', 'monthly'].map(t => (
+          {['daily', 'weekly', 'monthly', 'yearly'].map(t => (
             <button
               key={t}
               onClick={() => setTimeframe(t)}
@@ -292,6 +347,55 @@ export const Analytics = () => {
         </div>
       </div>
 
+      {/* Gross Sales / Completed Refunds / Net Sales / Wastage Loss */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-soft">
+          <div className="flex items-center gap-2">
+            <TrendingUp className="w-3.5 h-3.5 text-emerald-600" />
+            <span className="text-slate-400 text-[10px] font-bold uppercase tracking-wider">Gross Sales</span>
+          </div>
+          <span className="text-xl font-bold text-slate-900 dark:text-white mt-1 block">
+            {formatCurrency(financialSummary.grossSales, settings.store.currency)}
+          </span>
+          <span className="text-[10px] text-slate-400">before completed refunds</span>
+        </div>
+
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-soft">
+          <div className="flex items-center gap-2">
+            <RotateCcw className="w-3.5 h-3.5 text-rose-600" />
+            <span className="text-slate-400 text-[10px] font-bold uppercase tracking-wider">Completed Refunds</span>
+          </div>
+          <span className="text-xl font-bold text-rose-600 dark:text-rose-400 mt-1 block">
+            − {formatCurrency(financialSummary.completedRefunds, settings.store.currency)}
+          </span>
+          <span className="text-[10px] text-slate-400">
+            {financialSummary.returnRate.toFixed(1)}% of gross sales
+          </span>
+        </div>
+
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-soft">
+          <div className="flex items-center gap-2">
+            <Activity className="w-3.5 h-3.5 text-blue-600" />
+            <span className="text-slate-400 text-[10px] font-bold uppercase tracking-wider">Net Sales</span>
+          </div>
+          <span className="text-xl font-bold text-slate-900 dark:text-white mt-1 block">
+            {formatCurrency(financialSummary.netSales, settings.store.currency)}
+          </span>
+          <span className="text-[10px] text-slate-400">gross sales − completed refunds</span>
+        </div>
+
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-soft">
+          <div className="flex items-center gap-2">
+            <TrendingDown className="w-3.5 h-3.5 text-amber-600" />
+            <span className="text-slate-400 text-[10px] font-bold uppercase tracking-wider">Wastage Loss</span>
+          </div>
+          <span className="text-xl font-bold text-amber-600 dark:text-amber-400 mt-1 block">
+            {formatCurrency(financialSummary.wastageLoss, settings.store.currency)}
+          </span>
+          <span className="text-[10px] text-slate-400">inventory cost, tracked separately</span>
+        </div>
+      </div>
+
       {/* Revenue Trend Chart */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-soft">
 
@@ -302,12 +406,12 @@ export const Analytics = () => {
             </h3>
 
             <p className="text-xs text-slate-400">
-              Aggregated sales performance across selected horizon
+              Net Sales = Gross Sales − Completed Refunds (pending and rejected refunds excluded)
             </p>
           </div>
 
-          <span className="text-xs text-slate-500 dark:text-slate-400">
-            Based on recorded sales
+          <span className="px-2.5 py-1 text-[10px] font-bold rounded-full bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 shrink-0">
+            Refund-Adjusted
           </span>
         </div>
 
@@ -349,21 +453,45 @@ export const Analytics = () => {
               />
 
               <Tooltip
-                formatter={value => [
-                  `₹ ${Number(value).toLocaleString('en-IN')}`,
-                  'Gross Revenue'
-                ]}
-                contentStyle={{
-                  backgroundColor: '#0f172a',
-                  borderRadius: '12px',
-                  borderColor: '#1e293b',
-                  color: '#fff'
+                content={({ active, payload, label }) => {
+                  if (!active || !payload || payload.length === 0) return null;
+
+                  const point = payload[0].payload;
+
+                  return (
+                    <div className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white shadow-lg">
+                      <p className="font-bold mb-1">{label}</p>
+                      <p className="text-slate-300">
+                        Gross Sales: {formatCurrency(point.gross, settings.store.currency)}
+                      </p>
+                      <p className="text-rose-400">
+                        Completed Refunds: − {formatCurrency(point.refunds, settings.store.currency)}
+                      </p>
+                      <p className="text-blue-300 font-semibold">
+                        Net Sales: {formatCurrency(point.revenue, settings.store.currency)}
+                      </p>
+                      {typeof point.transactions === 'number' && (
+                        <p className="text-slate-400 mt-1">{point.transactions} invoices</p>
+                      )}
+                    </div>
+                  );
                 }}
               />
 
               <Area
                 type="monotone"
+                dataKey="gross"
+                name="Gross Sales"
+                stroke="#94a3b8"
+                strokeWidth={2}
+                strokeDasharray="4 4"
+                fillOpacity={0}
+              />
+
+              <Area
+                type="monotone"
                 dataKey="revenue"
+                name="Net Sales"
                 stroke="#2563eb"
                 strokeWidth={3}
                 fillOpacity={1}
@@ -371,6 +499,15 @@ export const Analytics = () => {
               />
             </AreaChart>
           </ResponsiveContainer>
+        </div>
+
+        <div className="flex items-center gap-4 mt-3 text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-0.5 rounded-full bg-slate-400" /> Gross Sales
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-0.5 rounded-full bg-blue-600" /> Net Sales (after completed refunds)
+          </span>
         </div>
       </div>
 
@@ -563,34 +700,50 @@ export const Analytics = () => {
         </div>
       </div>
 
-      {/* AI Anomaly Detection - Demonstration Mode */}
+      {/* Unusual Sales Activity */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-soft space-y-4">
 
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
 
-          <div className="flex items-center gap-2">
-            <Activity className="w-5 h-5 text-purple-600" />
+          <div className="flex items-start gap-2.5">
+            <Activity className="w-5 h-5 text-purple-600 shrink-0 mt-0.5" />
 
             <div>
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                Automated Demand Anomaly Detection Engine
+                Unusual Sales Activity
               </h3>
 
-              <p className="text-xs text-slate-400">
-                Isolation Forest & Z-score statistical pattern outlier identifier
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed max-w-3xl">
+                This feature checks your sales history to find unusual changes in product demand. For example, it can highlight when a product suddenly sells much more or much less than usual. This helps you identify unexpected sales patterns and make better stock decisions.
               </p>
             </div>
           </div>
 
-          <span className="px-2.5 py-1 text-[10px] font-bold rounded-full bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 flex items-center gap-1 self-start sm:self-auto">
-            <Sparkles className="w-3 h-3 text-amber-400" />
-            Demonstration Mode
+          <span className="px-2.5 py-1 text-[10px] font-bold rounded-full bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 self-start sm:self-auto shrink-0">
+            Live from sales data
           </span>
         </div>
 
-        <div className="p-3 bg-purple-50/60 dark:bg-purple-950/20 rounded-xl text-xs text-purple-900 dark:text-purple-300 border border-purple-100 dark:border-purple-900">
-          <strong>Demonstration Interface:</strong> The anomalies listed below illustrate how unexpected retail demand deviations (spikes, abrupt drop-offs, phantom inventory stockouts) are flagged for manager review before future Python backend automated retraining is initiated.
-        </div>
+        {anomaliesLoading && (
+          <p className="py-6 text-center text-xs text-slate-400">
+            Checking your sales history for unusual demand patterns...
+          </p>
+        )}
+
+        {!anomaliesLoading && anomalies.length === 0 && (
+          <div className="py-6 px-4 text-center rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-100 dark:border-slate-800">
+            <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
+              {hasSufficientAnomalyData
+                ? 'No unusual sales activity detected in the last 28 days.'
+                : 'Not enough sales history yet to detect unusual sales activity.'}
+            </p>
+            <p className="text-[11px] text-slate-400 mt-1">
+              {hasSufficientAnomalyData
+                ? 'Your recent product sales are within their normal daily range.'
+                : 'Record sales across at least 3 different days for a product so unusual demand spikes or drops can be identified.'}
+            </p>
+          </div>
+        )}
 
         <div className="divide-y divide-slate-100 dark:divide-slate-800">
           {anomalies.map(anomaly => (
@@ -600,7 +753,7 @@ export const Analytics = () => {
             >
               <div className="min-w-0 flex-1">
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <span className="font-bold text-slate-900 dark:text-white">
                     {anomaly.productName}
                   </span>
@@ -610,13 +763,27 @@ export const Analytics = () => {
                   </span>
                 </div>
 
-                <p className="text-[11px] text-slate-500 mt-1">
-                  <strong>Impact:</strong> {anomaly.impact} •
-                  <strong> Suspected Cause:</strong> {anomaly.suspectedCause}
-                </p>
+                {anomaly.explanation ? (
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-1">
+                    {anomaly.explanation}
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    <strong>Impact:</strong> {anomaly.impact} •
+                    <strong> Suspected Cause:</strong> {anomaly.suspectedCause}
+                  </p>
+                )}
 
-                <div className="mt-1 flex items-center gap-3 text-[10px] text-slate-400">
-                  <span>Detected: {anomaly.date}</span>
+                <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[10px] text-slate-500 dark:text-slate-400">
+                  <span>Date: <strong className="text-slate-700 dark:text-slate-200">{anomaly.date}</strong></span>
+
+                  {anomaly.observedValue && (
+                    <span>Observed: <strong className="text-slate-700 dark:text-slate-200">{anomaly.observedValue}</strong></span>
+                  )}
+
+                  {anomaly.baselineValue && (
+                    <span>Normal Average: <strong className="text-slate-700 dark:text-slate-200">{anomaly.baselineValue}</strong></span>
+                  )}
 
                   <span>
                     Confidence:{' '}
@@ -625,6 +792,37 @@ export const Analytics = () => {
                     </strong>
                   </span>
                 </div>
+
+                {Number.isFinite(anomaly.baselineUnits) && Number.isFinite(anomaly.observedUnits) && (
+                  <div className="mt-3 w-full max-w-sm">
+                    <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                      Normal vs actual units sold per day
+                    </div>
+                    <div className="h-28">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart
+                          data={[
+                            { label: 'Normal', units: anomaly.baselineUnits },
+                            { label: 'Actual', units: anomaly.observedUnits }
+                          ]}
+                          margin={{ top: 4, right: 8, left: -20, bottom: 0 }}
+                        >
+                          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                          <XAxis dataKey="label" tick={{ fontSize: 10 }} stroke="#94a3b8" />
+                          <YAxis tick={{ fontSize: 10 }} stroke="#94a3b8" allowDecimals={false} />
+                          <Tooltip
+                            formatter={(value) => [`${value} units`, 'Units sold']}
+                            contentStyle={{ fontSize: 11, borderRadius: 8 }}
+                          />
+                          <Bar dataKey="units" radius={[4, 4, 0, 0]}>
+                            <Cell fill="#64748b" />
+                            <Cell fill={anomaly.detectedType === 'Demand Drop' ? '#f59e0b' : '#e11d48'} />
+                          </Bar>
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
